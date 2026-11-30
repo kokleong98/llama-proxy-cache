@@ -79,7 +79,7 @@ parameters.
                ▼                      ▼
         {slot_save_path}/{model}_{key}   (KV cache files, per backend)
 
-        on the proxy host:  META_DIR/{key}.meta.json      (block-hash fingerprints)
+        on the proxy host:  META_DIR/{model}_{key}.meta.json (block-hash fingerprints)
                             result cache dir, request log, payload dir, dashboard
 ```
 
@@ -180,7 +180,9 @@ implements it; `GET /v1/models` and the `/_control/*` endpoints bypass it):
  ⑨ save_after (big requests, kv-enabled backend):
       skip if self-restore succeeded and SKIP_SAVE_ON_SELF_RESTORE (a
       warm "already running" skip only while the key's meta exists; a
-      missing meta → save to heal it)
+      missing meta → save to heal it), or the restore succeeded and the
+      candidate's block similarity (lcp / len(request blocks)) exceeds
+      SKIP_SAVE_SIMILARITY_TH (0 = disabled)
       else backend action=save, retried SAVE_RETRIES × SAVE_RETRY_DELAY_MS
       on success: last-KV := key, touch/write meta, LRU prune (META_MAX)
       which also removes same-named KV files from visible slot-save dirs
@@ -219,7 +221,9 @@ Key invariants:
   `dashboard` (each `None` = that feature disabled, the default).
 - Routes: `GET /v1/models`, `POST /v1/chat/completions`, the operator
   `POST /_control/backends/{index}/drain|resume` (always mounted, 404 on
-  out-of-range index), plus the dashboard's routes when loaded.
+  out-of-range index) and `POST /_control/meta/pin|unpin` (pin/unpin a
+  cached KV entry against cleanup — body `{"key": "<64-hex>"}`, 404 when
+  the key has no meta file), plus the dashboard's routes when loaded.
 - A single middleware wraps every request (active when a request logger
   and/or dashboard is loaded): it captures the W3C fields, starts the
   `ProcSample`, and wraps the response body so that when the body
@@ -258,18 +262,29 @@ Key invariants:
   isolates models' caches in a shared slot-save directory, and matches
   the id hashed into the key so a key always addresses the same filename
   it was saved under.
-- Meta files (`{key}.meta.json` in `META_DIR`): `key`, `model_id`,
-  `prefix_len`, `wpb`, `blocks` (the block-hash list), `timestamp` —
-  the fingerprint a future request's LCP scan compares against.
+- Meta files (`{lowercase(model_id)}_{key}.meta.json` in `META_DIR`, the
+  same model-prefixed stem as the KV file basename): `key`, `model_id`,
+  `prefix_len`, `wpb`, `blocks` (the block-hash list), `timestamp`,
+  `pinned` (operator pin, default `false`) — the fingerprint a future
+  request's LCP scan compares against. A **pinned** entry is excluded
+  from every cleanup path (the per-save `prune_meta` LRU and the periodic
+  `kv_cleanup` chain-depth + LRU re-enforcement) and does not count
+  toward `META_MAX` or occupy a chain depth slot — pinning an entry never
+  displaces another. Pins are set via `POST /_control/meta/pin|unpin` (or
+  by hand-editing the file) and survive restarts; pre-pin files (without
+  the field) read as unpinned. Legacy bare `{key}.meta.json` files
+  (pre-model-prefix builds) are still read and are migrated to the
+  prefixed name on the key's next save.
 - `find_best_restore_candidate`: scans all metas of the same model and
   `wpb`, computes `LCP ratio = lcp_blocks(req, meta) / min(len(req),
   len(meta))`, and returns the candidate with the best ratio at or above
   `LCP_TH` (default 0.1).
-- `prune_meta`: keeps at most `META_MAX` metas (default 10; 0 =
+- `prune_meta`: keeps at most `META_MAX` *unpinned* metas (default 10; 0 =
   unlimited), removing the oldest by `timestamp` (ties: mtime, filename;
   unparseable files count as oldest) and returning `(key, model_id)`
   pairs so the caller deletes the same-named KV files from the slot-save
-  directories it can see.
+  directories it can see. Pinned metas are never removed and do not count
+  toward the bound.
 
 ### 5.3 `slot_manager` — selection, locking, resilience
 
@@ -364,7 +379,7 @@ directory, and each backend's slot-save directory:
 | Artifact | Location | Owner | Content |
 |---|---|---|---|
 | KV file `{model}_{key}` | backend `slot_save_path` | llama-server (written by `action=save`) | the slot's raw KV state after a request |
-| Meta `{key}.meta.json` | proxy `META_DIR` | lpcache | block-hash fingerprint + model id + `wpb` + timestamp |
+| Meta `{model}_{key}.meta.json` | proxy `META_DIR` | lpcache | block-hash fingerprint + model id + `wpb` + timestamp |
 | In-memory `last_kv` | `SlotManager` | lpcache | the key a slot is known to be running right now |
 
 **Big vs small.** Only "big" requests (`n_words > BIG_THRESHOLD_WORDS`,
@@ -391,6 +406,22 @@ cleanup), the save re-runs and *heals* the meta/KV pair. A ratio-1.0
 restore from a *different* key always still saves (the file holds the
 other key's state).
 
+**The similarity save skip** (`SKIP_SAVE_SIMILARITY_TH`, default `0` =
+disabled): when the threshold is `> 0` and a request successfully
+restored from a *candidate* key, the post-request save (and with it the
+meta write — the two are always a pair) is also skipped when the
+candidate's shared block prefix covers at least the threshold's fraction
+of the request's *own* blocks — the block similarity,
+`lcp / len(request blocks)`. That is near `1.0` for a small multi-turn
+extension (the request only adds a few blocks beyond the candidate), so
+the new KV adds little beyond the candidate's and skipping the save
+limits the `action=save` API calls. The comparison is inclusive
+(`sim >= th`; equality skips). A `Rejected`/`Failed` restore always
+saves (the save heals the chain), and a candidate-less request always
+saves (it is the first key of a chain and must be cached). A
+self-restore has similarity `1.0`, so it is skipped by this rule too for
+any `0 < th < 1` — the two rules are independent, OR'd conditions.
+
 **Stale-meta cleanup.** A restore `Rejected` (backend 400) means the KV
 file is useless on that backend (missing, corrupt, or too big for the
 slot's context) — the proxy deletes the stale meta so it stops being a
@@ -404,11 +435,35 @@ too (the model id is unrecoverable from a corrupt meta, so KV names are
 matched by key suffix). Orphan KV files of *valid* metas are kept.
 
 **LRU.** After every successful save, `prune_meta` trims `META_MAX`
-entries (oldest by meta timestamp) and deletes the corresponding KV
-files from every visible slot-save directory. A restore of a surviving
-entry touches its meta timestamp, keeping hot entries alive; a pruned
-key simply falls back to the un-restored path (its meta is gone, so the
-next request re-saves it).
+*unpinned* entries (oldest by meta timestamp) and deletes the
+corresponding KV files from every visible slot-save directory. The
+periodic `kv_cleanup` task re-enforces the same bound while idle and
+also applies a per-conversation **chain-depth** rule (`MAX_CHAIN_KEPT_DEPTH`):
+a prefix-chain keeps only its newest `depth` *unpinned* keys. A restore
+of a surviving entry touches its meta timestamp, keeping hot entries
+alive; a pruned key simply falls back to the un-restored path (its meta
+is gone, so the next request re-saves it). **Pinned** entries
+(`Meta::pinned`, set via `POST /_control/meta/pin`) are exempt from both
+rules and do not count toward `META_MAX` or occupy a chain depth slot.
+
+**In-memory meta mirror.** The meta files remain the durable source of
+truth, but the proxy mirrors them in memory (the `meta_store` module) so
+restore-candidate selection does not re-read and re-parse up to
+`META_MAX` files on every big request. The mirror is write-through — an
+entry is inserted only after the meta file's atomic write succeeded
+(the save stage), touched in memory alongside the file rewrite on a
+successful restore, and removed whenever the file is removed (prune,
+stale-meta cleanup, periodic cleanup) — and it is re-synced from disk at
+startup (after the corrupt-meta scan) and after each periodic
+`kv_cleanup` round, so external edits to `META_DIR` self-heal within one
+cleanup interval; while the mirror is still cold (nothing saved since
+startup) candidate selection cold-loads it from disk in one pass. The
+mirror also carries a per-slot tag of the KV key that slot is *believed*
+to be running (mirroring `last_kv`, with the same caveats — a small
+request that overwrites a slot without a tracked save leaves the belief
+stale until the slot's next tracked restore/save). These "live" tags
+back the dashboard's KV Cache tab **live** column; routing never relies
+on them (key affinity still scans `last_kv` directly).
 
 ## 7. Plugin architecture
 

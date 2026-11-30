@@ -30,6 +30,16 @@
 //!   probe (the 1 s background probe loop keeps checking while it stays
 //!   unhealthy). 404 on an out-of-range index; excluded from the request
 //!   log and dashboard aggregates (operator traffic, not proxy traffic)
+//! - `POST /_control/meta/pin|unpin` — KV cache pin control (operator
+//!   endpoints, always mounted): body `{"key": "<64-hex sha256>"}` sets
+//!   the `pinned` flag in the entry's meta file, excluding it from every
+//!   cleanup path (the per-save `META_MAX` LRU prune and the periodic
+//!   `kv_cleanup` chain-depth + LRU re-enforcement). Pinned entries do
+//!   not count toward `META_MAX` or occupy a chain depth slot — pinning
+//!   an entry never displaces another. The flag is persisted to disk
+//!   first (it survives a restart), then mirrored in the in-memory store.
+//!   404 when the key has no meta file, 400 on a malformed body; excluded
+//!   from the request log and dashboard aggregates like the drain routes
 //!
 //! Request prefilter (optional): when a prefilter plugin is enabled
 //! (e.g. the `keyword` and/or `result_cache` plugins from the
@@ -76,6 +86,7 @@
 use crate::coalesce::{Flight, SharedOutcome, SingleFlight};
 use crate::config::Config;
 use crate::hashing;
+use crate::meta_store::MetaStore;
 use crate::procsample::ProcSample;
 use crate::slot_manager::{AcquireTimeout, GSlot, SaveOutcome, SlotGuard, SlotManager};
 use axum::Router;
@@ -88,9 +99,9 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use futures::StreamExt;
 use lpcache_plugins::{
-    BackendError, BackendScope, BackendStatus, Dashboard, JsonChat, LlamaBackend, PayloadLogger,
-    Prefilter, PrefilterDecision, PrefilterRequest, ProxyStatus, RequestLogRecord, RequestLogger,
-    RestoreOutcome, ResultStore, format_utc,
+    BackendError, BackendScope, BackendStatus, Dashboard, JsonChat, LiveKv, LlamaBackend,
+    PayloadLogger, Prefilter, PrefilterDecision, PrefilterRequest, ProxyStatus, RequestLogRecord,
+    RequestLogger, RestoreOutcome, ResultStore, format_utc,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -136,6 +147,14 @@ pub struct AppState {
     /// its own page/stats routes are excluded (`None` = disabled — the
     /// default).
     pub dashboard: Option<Arc<dyn Dashboard>>,
+    /// In-memory mirror of `META_DIR` (see the `meta_store` module): a
+    /// write-through cache of the per-key meta files, populated at the
+    /// save stage and re-synced from disk at startup and after each
+    /// periodic cleanup round. Restore-candidate selection reads it
+    /// instead of re-reading the meta files on every big request, and
+    /// its per-slot "live KV key" tags back the dashboard's live-slot
+    /// view.
+    pub meta_store: Arc<MetaStore>,
 }
 
 impl AppState {
@@ -167,7 +186,14 @@ pub fn router(state: AppState) -> Router {
         // proxy on a trusted network, like the rest of its surface):
         // take a backend out of / back into rotation at runtime.
         .route("/_control/backends/{index}/drain", post(control_drain))
-        .route("/_control/backends/{index}/resume", post(control_resume));
+        .route("/_control/backends/{index}/resume", post(control_resume))
+        // KV cache pin control (operator endpoints; `/_control/` traffic is
+        // excluded from the request log and dashboard stats like the
+        // backend drain routes above): exclude a cached entry from every
+        // cleanup path (per-save LRU prune + periodic kv_cleanup) — body
+        // `{"key": "<64-hex sha256>"}`.
+        .route("/_control/meta/pin", post(control_meta_pin))
+        .route("/_control/meta/unpin", post(control_meta_unpin));
     // The dashboard plugin (when loaded) owns its routes: the page at its
     // configured `path` and the stats API at `{path}/api/stats`.
     if let Some(d) = &state.dashboard {
@@ -210,7 +236,10 @@ async fn models(State(state): State<AppState>) -> Response {
 /// 404 when `index` is out of range. Not logged in the request log (like
 /// the dashboard's own routes): this is operator traffic, not proxied
 /// traffic.
-async fn control_drain(AxumPath(index): AxumPath<usize>, State(state): State<AppState>) -> Response {
+async fn control_drain(
+    AxumPath(index): AxumPath<usize>,
+    State(state): State<AppState>,
+) -> Response {
     if index >= state.config.backends.len() {
         return (
             StatusCode::NOT_FOUND,
@@ -240,7 +269,10 @@ async fn control_drain(AxumPath(index): AxumPath<usize>, State(state): State<App
 /// 404 when `index` is out of range. Not logged in the request log (like
 /// the dashboard's own routes): this is operator traffic, not proxied
 /// traffic.
-async fn control_resume(AxumPath(index): AxumPath<usize>, State(state): State<AppState>) -> Response {
+async fn control_resume(
+    AxumPath(index): AxumPath<usize>,
+    State(state): State<AppState>,
+) -> Response {
     if index >= state.config.backends.len() {
         return (
             StatusCode::NOT_FOUND,
@@ -259,6 +291,92 @@ async fn control_resume(AxumPath(index): AxumPath<usize>, State(state): State<Ap
         "rejoined": rejoined,
     }))
     .into_response()
+}
+
+/// `POST /_control/meta/pin` — pin a cached KV entry: body
+/// `{"key": "<64-hex sha256>"}` sets `pinned: true` on its meta file,
+/// excluding it from every cleanup path (the per-save `META_MAX` LRU
+/// prune and the periodic `kv_cleanup` chain-depth + LRU re-enforcement
+/// — see `hashing::Meta::pinned`). The pin is persisted in the meta file
+/// first (it survives a proxy restart), then mirrored in the in-memory
+/// store, so the change is effective immediately; no cleanup round is
+/// needed. Idempotent.
+///
+/// 404 when the key has no meta file; 400 when the body is not
+/// `{"key": "<non-empty string>"}` or the file is corrupt/unreadable.
+/// Not logged in the request log (like the other `/_control/` routes):
+/// this is operator traffic, not proxied traffic.
+async fn control_meta_pin(
+    State(state): State<AppState>,
+    body: Result<axum::Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    control_meta_set_pin(state, body, true).await
+}
+
+/// `POST /_control/meta/unpin` — release a pin (see [`control_meta_pin`])
+/// and let the entry take part in cleanup again from the next round.
+async fn control_meta_unpin(
+    State(state): State<AppState>,
+    body: Result<axum::Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    control_meta_set_pin(state, body, false).await
+}
+
+/// The shared pin/unpin implementation: parse `{"key": ...}`, flip the
+/// flag on disk (write-through, then store), and report the result.
+async fn control_meta_set_pin(
+    state: AppState,
+    body: Result<axum::Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+    pinned: bool,
+) -> Response {
+    let key = match body {
+        Ok(axum::Json(v)) => match v.get("key").and_then(|k| k.as_str()) {
+            Some(k) if !k.trim().is_empty() => k.trim().to_string(),
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({ "error": "body must be {\"key\": \"<64-hex sha256>\"}" })),
+                )
+                    .into_response();
+            }
+        },
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({ "error": "body must be {\"key\": \"<64-hex sha256>\"}" })),
+            )
+                .into_response();
+        }
+    };
+    // Blocking disk I/O (read + atomic rewrite of one small file) — keep
+    // it off the async worker threads, like the rest of the meta I/O.
+    let store = state.meta_store.clone();
+    let meta_dir = state.config.meta_dir.clone();
+    let model_id = state.config.model_id.clone();
+    let pin_key = key.clone();
+    let res = tokio::task::spawn_blocking(move || store.pin(&meta_dir, &model_id, &pin_key, pinned))
+        .await;
+    match res {
+        Ok(Ok(_)) => {
+            tracing::info!("meta_{} key={}", if pinned { "pinned" } else { "unpinned" }, &key[..key.len().min(16)]);
+            axum::Json(json!({ "key": key, "pinned": pinned })).into_response()
+        }
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({ "error": "no meta file for this key" })),
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({ "error": format!("meta file unreadable: {e}") })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({ "error": format!("pin task failed: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 /// Process start (for the dashboard's `uptime_secs`).
@@ -377,6 +495,23 @@ pub(crate) fn capture_status(state: &AppState) -> ProxyStatus {
     let meta_files = std::fs::read_dir(&cfg.meta_dir)
         .map(|d| d.filter(|e| e.is_ok()).count())
         .unwrap_or(0);
+    // The per-slot "live KV key" tags (the in-memory mirror of the
+    // slot manager's `last_kv` beliefs) — the dashboard's KV Cache tab
+    // shows which key each slot is currently believed to run.
+    let live_kv: Vec<LiveKv> = state
+        .meta_store
+        .live()
+        .into_iter()
+        .map(|(key, g)| LiveKv {
+            key,
+            backend: g.be,
+            slot: g.slot,
+        })
+        .collect();
+    // The operator-pinned KV keys (the dashboard's KV Cache tab shows a
+    // pin marker on their rows): pinned entries are excluded from every
+    // cleanup path — see `hashing::Meta::pinned`.
+    let pinned_keys = state.meta_store.pinned_keys();
     ProxyStatus {
         version: crate::config::VERSION.to_string(),
         uptime_secs: process_start().elapsed().as_secs_f64(),
@@ -386,6 +521,7 @@ pub(crate) fn capture_status(state: &AppState) -> ProxyStatus {
         slot_routing_policy: cfg.slot_routing_policy.as_str().to_string(),
         big_threshold_words: cfg.big_threshold_words,
         words_per_block: cfg.words_per_block,
+        skip_save_similarity_th: cfg.skip_save_similarity_th,
         meta_max: cfg.meta_max,
         meta_files,
         in_flight,
@@ -393,6 +529,8 @@ pub(crate) fn capture_status(state: &AppState) -> ProxyStatus {
         active_groups: state.sf.len(),
         backends,
         slots,
+        live_kv,
+        pinned_keys,
     }
 }
 
@@ -456,6 +594,15 @@ pub(crate) struct PipelineLog {
     /// candidate against the request's block hashes (present exactly when
     /// `restore_candidate` is).
     pub lcp_ratio: Option<f64>,
+    /// `lpcache-save-sim`: the save-skip-rule similarity (0..=1) of that
+    /// candidate against the request — the shared block prefix's share of
+    /// the REQUEST's own blocks (`lcp / len(request blocks)`,
+    /// `hashing::block_similarity`), the metric `SKIP_SAVE_SIMILARITY_TH`
+    /// compares against. Unlike `lcp_ratio` (the selection ratio
+    /// `lcp / min(both)`, always `1.0` for a prefix extension), this is
+    /// `1.0` only when the candidate covers the whole request (identical
+    /// keys included). Present exactly when `restore_candidate` is.
+    pub save_sim: Option<f64>,
     /// `lpcache-cache-hit`: present when a prefilter ran (`true` = served
     /// from the prefilter, `false` = let through).
     pub cache_hit: Option<bool>,
@@ -687,6 +834,7 @@ impl Drop for PendingRequestLog {
             save_ms,
             restore_candidate: self.pl.restore_candidate.clone(),
             lcp_ratio: self.pl.lcp_ratio,
+            save_sim: self.pl.save_sim,
             cache_hit: self.pl.cache_hit,
             coalesced: self.pl.coalesced,
             reason: self.pl.reason.clone(),
@@ -1147,26 +1295,40 @@ async fn run_pipeline(
     mut pl: PipelineLog,
 ) -> (Response, Option<SharedOutcome>) {
     let mut restore_key: Option<String> = None;
+    // The shared block prefix (in blocks) of the picked restore candidate
+    // — feeds the `SKIP_SAVE_SIMILARITY_TH` post-request save-skip check.
+    let mut restore_lcp: Option<usize> = None;
     if is_big {
         if state.config.backends.iter().any(|b| b.kv_cache) {
-            match hashing::find_best_restore_candidate(
-                &state.config.meta_dir,
+            // Candidate selection runs against the in-memory meta mirror
+            // (see the `meta_store` module) — no per-request meta-file
+            // reads: the store is populated at the save stage, loaded
+            // from disk at startup, re-synced after each cleanup round,
+            // and cold-loaded from disk once while still empty.
+            match hashing::find_best_restore_candidate_metas(
+                &state.meta_store.candidates(&state.config.meta_dir),
                 blocks,
                 state.config.words_per_block,
                 state.config.lcp_th,
                 backend_model_id,
             ) {
-                Some((k, ratio)) => {
+                Some((k, ratio, lcp)) => {
                     tracing::info!(
                         "restore_candidate basename={} ratio={ratio:.3}",
                         short16(&k)
                     );
                     restore_key = Some(k.clone());
+                    restore_lcp = Some(lcp);
                     // Request log: the candidate the LCP scan picked (may
                     // differ from the request's own key — a closest-prefix
                     // match) and how much of the prompt it covers.
                     pl.restore_candidate = Some(short16(&k));
                     pl.lcp_ratio = Some(ratio);
+                    // The save-skip-rule similarity (the metric
+                    // `SKIP_SAVE_SIMILARITY_TH` compares against) — computed
+                    // here, at candidate selection, so it is in the request
+                    // record whether or not the save is actually skipped.
+                    pl.save_sim = Some(hashing::block_similarity(lcp, blocks.len()));
                 }
                 None => tracing::info!("restore_candidate none"),
             }
@@ -1215,8 +1377,8 @@ async fn run_pipeline(
     // (README: pruning is by last save/restore time). A rejected restore
     // may instead remove a stale meta (KV file gone from all slot-save
     // dirs).
-    touch_restored_meta(state, &guard, &restore_key);
-    remove_stale_meta(state, &guard, &restore_key);
+    touch_restored_meta(state, &guard, &restore_key, backend_model_id);
+    remove_stale_meta(state, &guard, &restore_key, backend_model_id);
 
     // Up to 2 attempts: a connection-level failure (backend unreachable)
     // retries once on a slot of a *different* backend before the client
@@ -1256,8 +1418,8 @@ async fn run_pipeline(
                                 .map(|o| matches!(o, RestoreOutcome::Restored));
                             restore_call = restore_call_label(g2.restored, g2.restore_call);
                             restore_ms = g2.restore_ms;
-                            touch_restored_meta(state, &g2, &restore_key);
-                            remove_stale_meta(state, &g2, &restore_key);
+                            touch_restored_meta(state, &g2, &restore_key, backend_model_id);
+                            remove_stale_meta(state, &g2, &restore_key, backend_model_id);
                             guard = g2;
                             continue;
                         }
@@ -1325,6 +1487,7 @@ async fn run_pipeline(
             let sm = Arc::clone(&state.sm);
             let cfg = Arc::clone(&state.config);
             let sf = Arc::clone(&state.sf);
+            let meta_store = Arc::clone(&state.meta_store);
             let key2 = key.to_string();
             let prefix2 = prefix.to_string();
             let blocks2: Vec<String> = blocks.to_vec();
@@ -1352,17 +1515,30 @@ async fn run_pipeline(
             // save runs after this response has started, so the request log
             // reads the cell when the body completes.
             let save_ms_cell = Arc::clone(&pl.save_ms);
-            // `SKIP_SAVE_ON_SELF_RESTORE`: evaluated here, before `guard` is
-            // moved into the reader — when this request successfully restored
-            // its own key, the reader's "finally" save + meta write are
-            // skipped (the file already holds this key's state).
-            let skip_save = skip_save_for_self_restore(
+            // `SKIP_SAVE_ON_SELF_RESTORE` + `SKIP_SAVE_SIMILARITY_TH`:
+            // evaluated here, before `guard` is moved into the reader —
+            // when this request successfully restored its own key
+            // (self-restore) or a candidate whose blocks nearly cover its
+            // own (high similarity), the reader's "finally" save + meta
+            // write are skipped (the file already holds this key's state /
+            // the new KV would add little beyond the candidate's).
+            let skip_self = skip_save_for_self_restore(
                 cfg.skip_save_on_self_restore,
                 &guard,
                 &restore_key,
                 key,
+                backend_model_id,
                 &cfg.meta_dir,
             );
+            let skip_sim = skip_save_on_high_similarity(
+                cfg.skip_save_similarity_th,
+                &guard,
+                &restore_key,
+                restore_lcp,
+                blocks,
+            );
+            let skip_save = skip_self || skip_sim;
+            let skip_reason = kv_skip_reason(skip_self, restore_lcp, blocks, &restore_key);
             tokio::spawn(async move {
                 let mut s = sc.stream;
                 let mut client_gone = false;
@@ -1438,17 +1614,19 @@ async fn run_pipeline(
                 // written (it could not be loaded back by this backend
                 // anyway) — the same gating as the non-streaming save sites.
                 let ok = if cfg.backends[g.be].kv_cache && skip_save {
-                    // `SKIP_SAVE_ON_SELF_RESTORE`: the request just restored
-                    // its own key — the KV file already holds this key's
-                    // state and the restore touched the meta, so no save +
-                    // meta write; the slot bookkeeping still runs.
+                    // `SKIP_SAVE_ON_SELF_RESTORE` / `SKIP_SAVE_SIMILARITY_TH`:
+                    // the request just restored its own key (the KV file
+                    // already holds this key's state) or a nearly identical
+                    // candidate (the new KV adds little beyond it) — skip
+                    // the redundant save + meta write; the slot bookkeeping
+                    // still runs.
                     sm.report_success(g);
                     sm.mark_used(g);
                     tracing::info!(
-                        "kv_save_skipped g={g} key={} reason=self_restore",
+                        "kv_save_skipped g={g} key={} reason={skip_reason}",
                         short16(&key2)
                     );
-                    prune_cache(&cfg);
+                    prune_cache(&cfg, &meta_store);
                     false
                 } else if cfg.backends[g.be].kv_cache {
                     match sm.save_after(g, &key2, &kv_model2).await {
@@ -1487,17 +1665,22 @@ async fn run_pipeline(
                     false
                 };
                 if cfg.backends[g.be].kv_cache && !skip_save {
-                    if let Err(e) = hashing::write_meta(
-                        &cfg.meta_dir,
-                        &key2,
-                        &prefix2,
-                        &blocks2,
-                        cfg.words_per_block,
-                        &model_id2,
-                    ) {
+                    // Save stage (streaming): same write-through as the
+                    // non-streaming path — the meta file is written, then
+                    // mirrored in the in-memory store; the slot is tagged
+                    // only when the backend save actually landed (a 500
+                    // leaves the slot's `last_kv` untouched, like
+                    // `save_after` does).
+                    let meta =
+                        hashing::meta_for(&key2, &prefix2, &blocks2, cfg.words_per_block, &model_id2);
+                    if let Err(e) = hashing::write_meta_meta(&cfg.meta_dir, &meta) {
                         tracing::warn!("write_meta_exception key={}: {e}", short16(&key2));
                     } else {
-                        prune_cache(&cfg);
+                        meta_store.insert(meta);
+                        if ok {
+                            meta_store.set_slot(g, &key2);
+                        }
+                        prune_cache(&cfg, &meta_store);
                     }
                 }
                 sm.release(guard);
@@ -1580,8 +1763,8 @@ async fn run_pipeline(
                                 .map(|o| matches!(o, RestoreOutcome::Restored));
                             restore_call = restore_call_label(g2.restored, g2.restore_call);
                             restore_ms = g2.restore_ms;
-                            touch_restored_meta(state, &g2, &restore_key);
-                            remove_stale_meta(state, &g2, &restore_key);
+                            touch_restored_meta(state, &g2, &restore_key, backend_model_id);
+                            remove_stale_meta(state, &g2, &restore_key, backend_model_id);
                             guard = g2;
                             continue;
                         }
@@ -1620,28 +1803,50 @@ async fn run_pipeline(
                     // without this it would stay "never used" and the free-tier
                     // pick would pin all traffic to the first slot forever).
                     state.sm.mark_used(g);
-                    let skip_save = skip_save_for_self_restore(
+                    let skip_self = skip_save_for_self_restore(
                         state.config.skip_save_on_self_restore,
                         &guard,
                         &restore_key,
                         key,
+                        backend_model_id,
                         &state.config.meta_dir,
                     );
+                    let skip_sim = skip_save_on_high_similarity(
+                        state.config.skip_save_similarity_th,
+                        &guard,
+                        &restore_key,
+                        restore_lcp,
+                        blocks,
+                    );
+                    let skip_save = skip_self || skip_sim;
                     let save_ok = if is_big {
                         if state.config.backends[g.be].kv_cache && skip_save {
-                            // `SKIP_SAVE_ON_SELF_RESTORE`: the request just
-                            // restored its own key, so the KV file already
-                            // holds this key's state (and the restore touched
-                            // the meta) — skip the redundant save + meta
-                            // write. report_success/mark_used ran above.
+                            // `SKIP_SAVE_ON_SELF_RESTORE` /
+                            // `SKIP_SAVE_SIMILARITY_TH`: the request just
+                            // restored its own key (the KV file already holds
+                            // this key's state) or a nearly identical
+                            // candidate (the new KV adds little beyond it) —
+                            // skip the redundant save + meta write.
+                            // report_success/mark_used ran above.
                             tracing::info!(
-                                "kv_save_skipped g={g} key={} reason=self_restore",
-                                short16(key)
+                                "kv_save_skipped g={g} key={} reason={}",
+                                short16(key),
+                                kv_skip_reason(skip_self, restore_lcp, blocks, &restore_key)
                             );
-                            prune_cache(&state.config);
+                            prune_cache(&state.config, &state.meta_store);
                             false
                         } else if state.config.backends[g.be].kv_cache {
-                            match save_big(state, g, key, prefix, blocks, backend_model_id, kv_model).await {
+                            match save_big(
+                                state,
+                                g,
+                                key,
+                                prefix,
+                                blocks,
+                                backend_model_id,
+                                kv_model,
+                            )
+                            .await
+                            {
                                 Ok(out) => {
                                     // Request log: the total duration of the
                                     // action=save API calls (the backend may
@@ -1696,28 +1901,50 @@ async fn run_pipeline(
                     // would keep the first slot in the "never used" free tier
                     // and pin all traffic to it.
                     state.sm.mark_used(g);
-                    let skip_save = skip_save_for_self_restore(
+                    let skip_self = skip_save_for_self_restore(
                         state.config.skip_save_on_self_restore,
                         &guard,
                         &restore_key,
                         key,
+                        backend_model_id,
                         &state.config.meta_dir,
                     );
+                    let skip_sim = skip_save_on_high_similarity(
+                        state.config.skip_save_similarity_th,
+                        &guard,
+                        &restore_key,
+                        restore_lcp,
+                        blocks,
+                    );
+                    let skip_save = skip_self || skip_sim;
                     let save_ok = if is_big {
                         if state.config.backends[g.be].kv_cache && skip_save {
-                            // `SKIP_SAVE_ON_SELF_RESTORE`: the request just
-                            // restored its own key, so the KV file already
-                            // holds this key's state (and the restore touched
-                            // the meta) — skip the redundant save + meta
-                            // write. report_success/mark_used ran above.
+                            // `SKIP_SAVE_ON_SELF_RESTORE` /
+                            // `SKIP_SAVE_SIMILARITY_TH`: the request just
+                            // restored its own key (the KV file already holds
+                            // this key's state) or a nearly identical
+                            // candidate (the new KV adds little beyond it) —
+                            // skip the redundant save + meta write.
+                            // report_success/mark_used ran above.
                             tracing::info!(
-                                "kv_save_skipped g={g} key={} reason=self_restore",
-                                short16(key)
+                                "kv_save_skipped g={g} key={} reason={}",
+                                short16(key),
+                                kv_skip_reason(skip_self, restore_lcp, blocks, &restore_key)
                             );
-                            prune_cache(&state.config);
+                            prune_cache(&state.config, &state.meta_store);
                             false
                         } else if state.config.backends[g.be].kv_cache {
-                            match save_big(state, g, key, prefix, blocks, backend_model_id, kv_model).await {
+                            match save_big(
+                                state,
+                                g,
+                                key,
+                                prefix,
+                                blocks,
+                                backend_model_id,
+                                kv_model,
+                            )
+                            .await
+                            {
                                 Ok(out) => {
                                     // Request log: the total duration of the
                                     // action=save API calls (the backend may
@@ -1917,6 +2144,7 @@ fn skip_save_for_self_restore(
     guard: &SlotGuard,
     restore_key: &Option<String>,
     key: &str,
+    backend_model_id: &str,
     meta_dir: &Path,
 ) -> bool {
     enabled
@@ -1925,7 +2153,57 @@ fn skip_save_for_self_restore(
         // A cold restore call re-verified the file (its 200 loaded it); a
         // warm no-op did not, so trust the file only while the meta is
         // still on disk (the stat runs only for warm self-restores).
-        && (guard.restore_call || hashing::meta_exists(meta_dir, key))
+        && (guard.restore_call || hashing::meta_exists(meta_dir, backend_model_id, key))
+}
+
+/// `SKIP_SAVE_SIMILARITY_TH`: whether this request's post-request KV save
+/// can be skipped because its KV would add little beyond the restore
+/// candidate it just restored from — true only when the threshold is
+/// enabled (`> 0`), a restore candidate was picked, the restore
+/// *succeeded*, and the candidate's shared block prefix covers at least
+/// `th` of the request's own blocks (the block similarity,
+/// `hashing::block_similarity(lcp, len(request blocks))`). The skip covers
+/// the `action=save` API call and the meta write (the two are always a
+/// pair — a meta without its KV file just triggers rejected restores).
+/// `Rejected`/`Failed` restores always save (the save heals the chain),
+/// and a request with no candidate saves (the first key of a chain must
+/// always be cached). A self-restore (candidate == own key) has
+/// similarity `1.0`, so it is skipped by this rule too for any
+/// `0 < th < 1` (consistent with `SKIP_SAVE_ON_SELF_RESTORE`; either rule
+/// may fire — they are independent OR'd conditions).
+fn skip_save_on_high_similarity(
+    th: f64,
+    guard: &SlotGuard,
+    restore_key: &Option<String>,
+    restore_lcp: Option<usize>,
+    blocks: &[String],
+) -> bool {
+    th > 0.0
+        && restore_key.is_some()
+        && guard.restored == Some(RestoreOutcome::Restored)
+        && restore_lcp.is_some_and(|lcp| hashing::block_similarity(lcp, blocks.len()) >= th)
+}
+
+/// The `kv_save_skipped` log reason for a skipped post-request save:
+/// `self_restore` for the self-restore rule, otherwise
+/// `high_similarity sim=… candidate=…` with the block similarity to the
+/// restore candidate (the rule that fired — `skip_self` is checked first).
+fn kv_skip_reason(
+    skip_self: bool,
+    restore_lcp: Option<usize>,
+    blocks: &[String],
+    restore_key: &Option<String>,
+) -> String {
+    if skip_self {
+        return "self_restore".to_string();
+    }
+    format!(
+        "high_similarity sim={:.3} candidate={}",
+        restore_lcp
+            .map(|l| hashing::block_similarity(l, blocks.len()))
+            .unwrap_or(0.0),
+        restore_key.as_ref().map(|k| short16(k)).unwrap_or_default()
+    )
 }
 
 /// LRU bookkeeping: a successful restore counts as a "use" of the cached
@@ -1934,11 +2212,31 @@ fn skip_save_for_self_restore(
 /// request's post-save prune (README: pruning is by last save/restore
 /// time). A meta file that a concurrent prune already removed is a no-op
 /// with a warning.
-fn touch_restored_meta(state: &AppState, guard: &SlotGuard, restore_key: &Option<String>) {
+///
+/// The in-memory meta mirror is updated at the same events (see the
+/// `meta_store` module): a successful restore bumps the entry's
+/// in-memory timestamp and tags the slot with the key (the slot is
+/// believed to run it now — the same belief as the slot manager's
+/// `last_kv`); a failed or rejected restore cleared that `last_kv`, so
+/// the slot's tag is dropped (the key's entry may survive — it can still
+/// be restored onto another slot; only the *tag* is gone).
+fn touch_restored_meta(
+    state: &AppState,
+    guard: &SlotGuard,
+    restore_key: &Option<String>,
+    backend_model_id: &str,
+) {
     if guard.restored == Some(RestoreOutcome::Restored)
         && let Some(rk) = restore_key
     {
-        hashing::touch_meta(&state.config.meta_dir, rk);
+        hashing::touch_meta(&state.config.meta_dir, backend_model_id, rk);
+        state.meta_store.touch(rk);
+        state.meta_store.set_slot(guard.slot, rk);
+    } else if matches!(
+        guard.restored,
+        Some(RestoreOutcome::Failed) | Some(RestoreOutcome::Rejected)
+    ) {
+        state.meta_store.clear_slot(guard.slot);
     }
 }
 
@@ -1953,7 +2251,12 @@ fn touch_restored_meta(state: &AppState, guard: &SlotGuard, restore_key: &Option
 /// transient for that one backend ("no available space in KV cache"), and
 /// meta files are not backend-specific, so in a multi-backend setup the
 /// file may live in another backend's dir.
-fn remove_stale_meta(state: &AppState, guard: &SlotGuard, restore_key: &Option<String>) {
+fn remove_stale_meta(
+    state: &AppState,
+    guard: &SlotGuard,
+    restore_key: &Option<String>,
+    backend_model_id: &str,
+) {
     if guard.restored == Some(RestoreOutcome::Rejected)
         && let Some(rk) = restore_key
     {
@@ -1968,14 +2271,19 @@ fn remove_stale_meta(state: &AppState, guard: &SlotGuard, restore_key: &Option<S
             // the file is gone — keep the meta (status quo).
             return;
         }
-        // The KV file is addressed by its model-prefixed name
-        // ({lowercase(model_id)}_{key}; the model id from the restore
-        // key's meta file) — or, for caches saved before the prefix, by
-        // the legacy bare name.
-        let meta_model_id = std::fs::read_to_string(state.config.meta_dir.join(format!("{rk}.meta.json")))
-            .ok()
-            .and_then(|txt| serde_json::from_str::<hashing::Meta>(&txt).ok())
-            .map(|m| m.model_id);
+        // The meta file is found under its model-prefixed name (or the
+        // legacy bare name of a pre-model-prefix write, see
+        // `hashing::locate_meta`); the KV file is addressed by its
+        // model-prefixed name ({lowercase(model_id)}_{key}; the model id
+        // from the restore key's meta file) — or, for caches saved before
+        // the prefix, by the legacy bare name.
+        let meta_path = hashing::locate_meta(&state.config.meta_dir, backend_model_id, rk);
+        let meta_model_id = meta_path.as_deref().and_then(|p| {
+            std::fs::read_to_string(p)
+                .ok()
+                .and_then(|txt| serde_json::from_str::<hashing::Meta>(&txt).ok())
+                .map(|m| m.model_id)
+        });
         if dirs.iter().any(|d| {
             d.join(rk).is_file()
                 || meta_model_id
@@ -1987,12 +2295,20 @@ fn remove_stale_meta(state: &AppState, guard: &SlotGuard, restore_key: &Option<S
             // available space"): it may still restore — keep the meta.
             return;
         }
-        let path = state.config.meta_dir.join(format!("{rk}.meta.json"));
+        let Some(path) = meta_path else {
+            // A concurrent prune already removed it: nothing to do.
+            tracing::debug!("stale_meta_missing key={} (already pruned)", short16(rk));
+            return;
+        };
         match std::fs::remove_file(&path) {
-            Ok(()) => tracing::warn!(
-                "stale_meta_removed key={} (restore rejected; KV file missing from all slot-save dirs)",
-                short16(rk)
-            ),
+            Ok(()) => {
+                tracing::warn!(
+                    "stale_meta_removed key={} (restore rejected; KV file missing from all slot-save dirs)",
+                    short16(rk)
+                );
+                // Mirror the removal in the in-memory meta store.
+                state.meta_store.remove(rk);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::debug!("stale_meta_missing key={} (already pruned)", short16(rk));
             }
@@ -2062,22 +2378,27 @@ async fn save_big(
             SharedOutcome::Json(500, json!({ "error": msg })),
         ))
     })?;
-    hashing::write_meta(
-        &state.config.meta_dir,
+    // Save stage: the meta file is written atomically, then the SAME
+    // value is mirrored in the in-memory meta store (write-through —
+    // the store never holds an entry the disk does not have) and the
+    // slot is tagged with the key (the slot now runs exactly this KV).
+    let meta = hashing::meta_for(
         key,
         prefix,
         blocks,
         state.config.words_per_block,
         backend_model_id,
-    )
-    .map_err(|e| {
+    );
+    hashing::write_meta_meta(&state.config.meta_dir, &meta).map_err(|e| {
         let msg = e.to_string();
         Box::new((
             json_error(500, msg.clone()),
             SharedOutcome::Json(500, json!({ "error": msg })),
         ))
     })?;
-    prune_cache(&state.config);
+    state.meta_store.insert(meta);
+    state.meta_store.set_slot(g, key);
+    prune_cache(&state.config, &state.meta_store);
     tracing::info!(
         "kv_saved g={g} key={} ok={} save_ms={:.1}",
         short16(key),
@@ -2098,7 +2419,7 @@ async fn save_big(
 /// to removing the legacy bare `{key}` file (caches saved before the
 /// model prefix self-heal). Pruning only ever deletes files, and a later
 /// restore of a pruned key simply fails and falls back to a full prefill.
-fn prune_cache(config: &Config) {
+fn prune_cache(config: &Config, store: &MetaStore) {
     if config.meta_max == 0 {
         return;
     }
@@ -2106,32 +2427,12 @@ fn prune_cache(config: &Config) {
     if pruned.is_empty() {
         return;
     }
+    let dirs = config.slot_save_dirs();
     for (key, model_id) in &pruned {
-        for dir in config.slot_save_dirs() {
-            let prefixed = dir.join(hashing::kv_basename(model_id, key));
-            match std::fs::remove_file(&prefixed) {
-                Ok(()) => {}
-                // NotFound is normal: the KV file may only exist in some
-                // backends' directories (or nowhere if none is configured)
-                // — fall back to the legacy bare name.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if let Err(e) = std::fs::remove_file(dir.join(key)) {
-                        tracing::debug!(
-                            "prune_kv_fail dir={} key={}: {e}",
-                            dir.display(),
-                            short16(key)
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::debug!(
-                        "prune_kv_fail dir={} key={}: {e}",
-                        dir.display(),
-                        short16(key)
-                    );
-                }
-            }
-        }
+        hashing::remove_kv_files(&dirs, key, model_id);
+        // Mirror the meta-file removal in the in-memory store (drops the
+        // entry and any slot tag pointing at the pruned key).
+        store.remove(key);
     }
 }
 

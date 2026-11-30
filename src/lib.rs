@@ -30,6 +30,8 @@ pub mod app;
 pub mod coalesce;
 pub mod config;
 pub mod hashing;
+pub mod kv_cleanup;
+pub mod meta_store;
 pub mod mock_backend;
 pub mod procsample;
 pub mod slot_manager;

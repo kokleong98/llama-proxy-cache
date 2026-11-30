@@ -13,7 +13,7 @@ client (OpenAI API)                llama.cpp backend(s)
 │  • prefix hashing  • big/small  • LCP restore lookup   │
 │  • slot locks (key-affinity / LRU)  • SSE passthrough│
 │  • prefilter: keyword/guard reject + result-cache serve (opt.) │
-│  • saves KV cache + writes <key>.meta.json            │
+│  • saves KV cache + writes {model}_{key}.meta.json  │
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -252,7 +252,8 @@ resume at least one backend to restore service.
 | `BIG_THRESHOLD_WORDS` | `500`                      | requests above this word count are "big" (saved)    |
 | `LCP_TH`              | `0.1`                      | min. shared-block ratio (0..1) to restore a cache   |
 | `SKIP_SAVE_ON_SELF_RESTORE` | `true`             | skip the post-request KV save when the request successfully restored its own key (a cold restore's 200 proved the KV file's presence; a warm "already running" no-op restore skips while the key's meta file is still on disk, and re-saves to heal it when the meta is gone); a ratio-1.0 *prefix* match (multi-turn extension) is not a self-restore and still saves |
-| `META_DIR`            | `./kv_meta` (relative to CWD) | where `<key>.meta.json` files live — use an absolute path |
+| `SKIP_SAVE_SIMILARITY_TH` | `0`                | when `> 0`, skip the post-request KV save + meta write of a big request that successfully restored from a candidate key when the candidate's shared block prefix covers at least this fraction (0..1) of the request's own blocks — a near-duplicate extension's KV adds little beyond the candidate's (limiting KV save API calls); `0` = disabled (always save) |
+| `META_DIR`            | `./kv_meta` (relative to CWD) | where `{lowercase(model_id)}_{key}.meta.json` files live (legacy bare `{key}.meta.json` files are still read and migrated on next save) — use an absolute path |
 | `META_MAX`            | `10`                        | max meta files kept; oldest are pruned (with their KV files) after each save — 0 disables pruning |
 | `STARTUP_CLEANUP_KV`  | `false`                     | the startup scan of `META_DIR` also removes the orphan KV files of removed corrupt metas (the corrupt `.meta.json` files themselves are always removed) |
 | `SLOT_SAVE_PATH`      | —                            | the backend's `--slot-save-path` dir (single-backend fallback); where pruned KV files are removed from |
@@ -291,6 +292,7 @@ built-in defaults. `--help` prints the full list with defaults:
 | `--big-threshold-words <N>`   | `BIG_THRESHOLD_WORDS` |
 | `--lcp-th <F>`                | `LCP_TH`            |
 | `--skip-save-on-self-restore <BOOL>` | `SKIP_SAVE_ON_SELF_RESTORE` |
+| `--skip-save-similarity-th <F>` | `SKIP_SAVE_SIMILARITY_TH` |
 | `--meta-dir <PATH>`           | `META_DIR`          |
 | `--meta-max <N>`              | `META_MAX`          |
 | `--startup-cleanup-kv <BOOL>` | `STARTUP_CLEANUP_KV`|
@@ -660,6 +662,14 @@ journalctl -u lpcache -f
 - **`LCP_TH`** — `0.1` is the default. Raise toward `0.8`+ if you see weak
   matches being restored (wastes the restore); lower toward `0.05` if good
   candidates are being skipped.
+- **`SKIP_SAVE_SIMILARITY_TH`** — `0` (disabled) is the default: every
+  restored big request saves. Set it `> 0` (e.g. `0.9`) to skip the
+  post-request KV save of a request that is nearly the same KV as the
+  candidate it just restored (its block similarity to the candidate
+  exceeds the threshold) — useful when multi-turn extensions add only a
+  few blocks each and the `action=save` API calls dominate. Keep it
+  conservative: a skipped save also skips the meta write, so the extended
+  key is not cached as a future candidate until something else saves it.
 - **`n_slots`** — keep it equal to the backend's `-np`. Over-stating it makes
   the proxy pin slots that don't exist; under-stating it wastes slots.
 - **Cache size** — the proxy keeps at most `META_MAX` meta files (default

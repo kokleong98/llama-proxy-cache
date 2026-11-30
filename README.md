@@ -63,8 +63,10 @@ full prefill cost every time.
 3. **Big/small requests** — requests with more than `BIG_THRESHOLD_WORDS`
    (default 500) words are "big": they run with `cache_prompt=true` and
    their KV cache is saved to the backend after completion, with a
-   `<key>.meta.json` file (block hashes, model id, wpb, timestamp) written
-   to `META_DIR`. When `SKIP_SAVE_ON_SELF_RESTORE` is on (the default) the
+   `{lowercase(model_id)}_{key}.meta.json` file (block hashes, model id,
+   wpb, timestamp) written to `META_DIR`. A legacy bare `{key}.meta.json`
+   file (from a pre-model-prefix build) is still read and is migrated to
+   the prefixed name on the key's next save. When `SKIP_SAVE_ON_SELF_RESTORE` is on (the default) the
    post-request save is skipped if the request just successfully restored
    its *own* key — a cold restore's 200 proved the KV file's presence, and
    a warm "already running" no-op restore skips the save while the key's
@@ -103,7 +105,26 @@ full prefill cost every time.
    pruning. A later restore of a pruned key simply fails and falls back to
    a full prefill. At startup, corrupt `.meta.json` files in `META_DIR`
    are removed (and, with `STARTUP_CLEANUP_KV=true`, the orphan KV files
-   of the removed metas as well).
+   of the removed metas as well). The meta files are also mirrored in
+   memory (loaded at startup, updated at the save stage, re-synced after
+   each cleanup round), so restore-candidate selection runs in memory
+   instead of re-reading them on every big request.
+   Additionally a periodic cleanup task runs every
+   `KV_CLEANUP_INTERVAL_SECS` (default 60, `0` = disabled): per
+   conversation prefix-chain (a sequence of cached keys of the same model
+   where each key's block list strictly extends the previous one's —
+   successive turns of one conversation) it keeps only the newest
+   `MAX_CHAIN_KEPT_DEPTH` keys (default 2, `0` = disabled) and removes the
+   older metas plus their KV files, then re-enforces the `META_MAX` bound
+   while idle. It runs on the blocking pool, shares no locks with the
+   request path, and a key restored in the meantime is never evicted
+   (its meta file is re-checked right before removal).
+    A meta entry can be **pinned** to exclude it from every cleanup path — `POST
+    /_control/meta/pin` (body `{"key": "<64-hex>"}`; `unpin` to release)
+    sets the `pinned` flag in the entry’s meta file, which survives
+    restarts. Pinned entries are never pruned by the `META_MAX` LRU or the
+    chain-depth rule and do not count toward `META_MAX` or occupy a chain
+    depth slot — pinning an entry never displaces another.
 8. **Request log** (optional) — when `REQUEST_LOG` is enabled, every
    finished request (including failed ones) becomes one W3C Extended Log
    Format (XLF) record appended to a size-rotated file — see [Request
@@ -142,8 +163,11 @@ and the query string (llama.cpp accepts it in several places depending on the bu
 | `BIG_THRESHOLD_WORDS` | `500`             | word count above which a request is "big"      |
 | `LCP_TH`            | `0.1`               | minimum LCP block ratio to restore a cache     |
 | `SKIP_SAVE_ON_SELF_RESTORE` | `true`        | skip the post-request KV save when the request successfully restored its own key (a cold restore's 200 proved the file's presence; a warm "already running" no-op restore skips while the key's meta file is still on disk, and re-saves to heal it when the meta is gone; ratio-1.0 prefix matches, i.e. multi-turn extensions, still save) |
-| `META_DIR`          | `./kv_meta`         | where `<key>.meta.json` files live             |
+| `SKIP_SAVE_SIMILARITY_TH`   | `0`           | when `> 0`, skip the post-request KV save + meta write of a big request that successfully restored from a candidate key when the candidate's shared block prefix covers at least this fraction (0..1) of the request's own blocks — a near-duplicate extension's KV adds little beyond the candidate's (limiting KV save API calls); `0` = disabled (always save) |
+| `META_DIR`          | `./kv_meta`         | where `{lowercase(model_id)}_{key}.meta.json` files live |
 | `META_MAX`          | `10`                | max meta files kept (LRU); 0 = unlimited       |
+| `KV_CLEANUP_INTERVAL_SECS` | `60` (s)      | seconds between periodic KV cache + meta cleanup rounds: per conversation prefix-chain keep the newest `MAX_CHAIN_KEPT_DEPTH` keys (remove the older metas and their KV files) and re-enforce the `META_MAX` LRU bound; 0 = disabled |
+| `MAX_CHAIN_KEPT_DEPTH` | `2`             | newest keys kept per conversation prefix-chain by the periodic cleanup; 0 = disabled |
 | `STARTUP_CLEANUP_KV`| `false`             | the startup meta scan also removes the orphan KV files of removed corrupt metas (the corrupt meta files themselves are always removed) |
 | `SLOT_SAVE_PATH`    | —                   | backend's `--slot-save-path` dir (single-backend fallback); pruned KV files are removed from it |
 | `REQUEST_TIMEOUT`   | `600` (s)           | per-request timeout to the backend             |
@@ -171,8 +195,9 @@ and the query string (llama.cpp accepts it in several places depending on the bu
 Every variable is also available as a command-line flag (see
 `./target/release/lpcache --help`): `--backends`, `--llama-url`,
 `--n-slots`, `--words-per-block`, `--big-threshold-words`, `--lcp-th`,
-`--skip-save-on-self-restore`,
-`--meta-dir`, `--meta-max`, `--slot-save-path`, `--request-timeout`,
+`--skip-save-on-self-restore`, `--skip-save-similarity-th`,
+`--meta-dir`, `--meta-max`, `--kv-cleanup-interval-secs`,
+`--max-chain-kept-depth`, `--slot-save-path`, `--request-timeout`,
 `--model-id`, `--port`, `--api-key` (→ `LLAMA_API_KEY`), `--log-level`,
 `--stream-queue-size`,
 `--coalesce-requests`, `--plugins` (→ `PLUGINS`),
@@ -226,7 +251,7 @@ lpcache performance fields, then lpcache resource fields —
 `sc-bytes`, `lpcache-model`, `lpcache-stream`, `lpcache-key`,
 `lpcache-n-words`, `lpcache-is-big`, `lpcache-backend`, `lpcache-slot`,
 `lpcache-restored`, `lpcache-restore-call`, `lpcache-restore-candidate`,
-`lpcache-lcp-ratio`, `lpcache-cache-hit`,
+`lpcache-lcp-ratio`, `lpcache-save-sim`, `lpcache-cache-hit`,
 `lpcache-coalesced`, `lpcache-reason`, `lpcache-prompt-tokens`,
 `lpcache-completion-tokens`, `lpcache-cached-tokens`,
 `lpcache-prefill-ms`, `lpcache-gen-ms`, `lpcache-prefill-tps`,
@@ -347,7 +372,12 @@ badge and is excluded from new requests until resumed; the buttons POST
 to the proxy's own `/_control/backends/<i>/drain|resume` endpoints), the
 slot-occupancy
 grid, the recent-requests table (which carries the backend index, slot
-and the KV-restore / KV-save API call durations of each request) and a
+and the KV-restore / KV-save API call durations of each request, plus
+per-request badges for whether each KV-cache API call was made — restore:
+`restore` / `warm` / `restore-rej` / `restore-fail`, save: `save` /
+`save-skip` (a big request whose successful restore triggered no save —
+suppressed by the skip rules) — and no badge when the call was not
+applicable) and a
 per-key KV table (each distinct restored or saved request key with its
 restore count and the cumulative restore/save API call durations, sorted
 by the highest restore count) — only one tab
@@ -563,14 +593,14 @@ words appended — the second request logs
 
 The suite spans the core proxy (`lpcache`), the adapter plugin library
 (`lpcache-plugins`) and the configurator (`lpcache-config`) across unit,
-integration and doc tests — **358 passing tests** plus **2 ignored** doc
+integration and doc tests — **379 passing tests** plus **2 ignored** doc
 tests:
 
 | Suite | Location | Tests | Command |
 | --- | --- | ---: | --- |
-| Core proxy units | `src/` | 123 | `cargo test -p lpcache --lib` |
+| Core proxy units | `src/` | 151 | `cargo test -p lpcache --lib` |
 | Plugin library units | `plugins/src/` | 114 | `cargo test -p lpcache-plugins --lib` |
-| Proxy integration (end-to-end) | `tests/api.rs` | 77 | `cargo test -p lpcache --test api` |
+| Proxy integration (end-to-end) | `tests/api.rs` | 84 | `cargo test -p lpcache --test api` |
 | Backend-client integration | `tests/client.rs` | 15 | `cargo test -p lpcache --test client` |
 | Configurator units | `configurator/src/` | 29 | `cargo test -p lpcache-config` |
 | Plugin doc tests | `plugins/src/` | 3 (1 + 2 ignored) | `cargo test -p lpcache-plugins --doc` |
@@ -579,7 +609,7 @@ Everything runs at once with `cargo test --workspace`. Narrow the run with a
 name filter (e.g. `cargo test -p lpcache --test api restore`) or add
 `-- --ignored` to also execute the ignored doctests.
 
-### Core proxy units — `lpcache` (123, `src/`)
+### Core proxy units — `lpcache` (151, `src/`)
 
 Unit tests live in `#[cfg(test)]` modules next to the code they cover.
 
@@ -695,7 +725,7 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
 - **Wizard** (`wizard.rs`, 3): the menu covers every action, host/port
   parsing, backend list line shapes.
 
-### Integration tests — `lpcache` (92, `tests/`)
+### Integration tests — `lpcache` (99, `tests/`)
 
 - **`tests/client.rs` (15)** — the built-in `llama` plugin's `LlamaClient`
   against the mock backend: model-id lookup (up/down), API-key authorization
@@ -703,7 +733,7 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
   non-JSON content-type, malformed/non-object bodies, HTTP errors), streaming
   (chunk reassembly, error status), save/restore status-code mapping, and
   trailing-slash base-URL normalization.
-- **`tests/api.rs` (77)** — the full proxy (axum app) in front of a mock
+- **`tests/api.rs` (81)** — the full proxy (axum app) in front of a mock
   llama.cpp backend:
   - *Basics* (2): configured model id on `/v1/models`, model defaulting.
   - *Cache lifecycle* (3): small request (no save/meta), big request (save +
@@ -755,6 +785,12 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
     (self-restore), stays skipped on a warm self-restore whose meta
     exists, and heals a missing meta on a warm self-restore (the
     post-request save re-writes the KV file and meta).
+  - *Similarity save skip* (3): with `SKIP_SAVE_SIMILARITY_TH`, the
+    post-request KV save + meta write of a restored big request is
+    skipped when its block similarity to the restore candidate (the
+    shared block prefix's share of the request's blocks) meets or
+    exceeds the threshold (inclusive `>=`; equality skips), and always
+    saves when the threshold is 0 (the default).
   - *Request log* (6): XLF record per request, restore candidate + LCP
     ratio fields, stream perf fields, delivered stream bytes, failed
     request without pipeline fields, rotation + `keep`.

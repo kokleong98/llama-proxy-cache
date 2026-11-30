@@ -13,9 +13,10 @@
 //!                SLOT_ROUTING_POLICY / LLAMA_API_KEY
 //! [[backend]]    one entry per backend (BACKENDS when >1, LLAMA_URL /
 //!                N_SLOTS / SLOT_SAVE_PATH for a single backend)
-//! [kv_cache]     WORDS_PER_BLOCK / BIG_THRESHOLD_WORDS / LCP_TH / META_DIR /
-//!                META_MAX / SLOT_SAVE_PATH / SAVE_RETRIES /
-//!                SAVE_RETRY_DELAY_MS
+//! [kv_cache]     WORDS_PER_BLOCK / BIG_THRESHOLD_WORDS / LCP_TH /
+//!                SKIP_SAVE_SIMILARITY_TH / META_DIR /
+//!                META_MAX / KV_CLEANUP_INTERVAL_SECS / MAX_CHAIN_KEPT_DEPTH /
+//!                SLOT_SAVE_PATH / SAVE_RETRIES / SAVE_RETRY_DELAY_MS
 //! [prefilter]    PREFILTER_BLOCKLIST / PREFILTER_CASE_INSENSITIVE /
 //!                PREFILTER_RESULT_CACHE_DIR / PREFILTER_RESULT_CACHE_TTL
 //! [request_log]  REQUEST_LOG / REQUEST_LOG_PATH / REQUEST_LOG_MAX_BYTES /
@@ -101,10 +102,22 @@ pub struct KvCacheConfig {
     pub big_threshold_words: usize,
     /// `LCP_TH`: min. shared-block ratio (0..1) for a restore candidate.
     pub lcp_th: f64,
+    /// `SKIP_SAVE_SIMILARITY_TH`: block-similarity threshold (0..1); when
+    /// `> 0`, a big request that successfully restored from a candidate
+    /// whose shared block prefix covers at least this fraction of the
+    /// request's own blocks skips the post-request KV save + meta write
+    /// (limiting KV save API calls). `0` = disabled.
+    pub skip_save_similarity_th: f64,
     /// `META_DIR`: meta file directory (relative to the proxy's CWD).
     pub meta_dir: String,
     /// `META_MAX`: LRU bound on meta files kept (`0` = unlimited).
     pub meta_max: usize,
+    /// `KV_CLEANUP_INTERVAL_SECS`: seconds between periodic KV cache + meta
+    /// cleanup rounds (`0` = the background task is disabled).
+    pub kv_cleanup_interval_secs: u64,
+    /// `MAX_CHAIN_KEPT_DEPTH`: newest keys kept per conversation
+    /// prefix-chain by the periodic cleanup (`0` = disabled).
+    pub max_chain_kept_depth: usize,
     /// `SLOT_SAVE_PATH`: backend `--slot-save-path` dir, single-backend
     /// fallback only (`""` = none; with multiple backends use the
     /// per-backend `slot_save_path`).
@@ -196,8 +209,11 @@ impl Default for KvCacheConfig {
             words_per_block: lpcache::config::DEFAULT_WORDS_PER_BLOCK,
             big_threshold_words: lpcache::config::DEFAULT_BIG_THRESHOLD_WORDS,
             lcp_th: lpcache::config::DEFAULT_LCP_TH,
+            skip_save_similarity_th: lpcache::config::DEFAULT_SKIP_SAVE_SIMILARITY_TH,
             meta_dir: lpcache::config::DEFAULT_META_DIR.to_string(),
             meta_max: lpcache::config::DEFAULT_META_MAX,
+            kv_cleanup_interval_secs: lpcache::config::DEFAULT_KV_CLEANUP_INTERVAL_SECS,
+            max_chain_kept_depth: lpcache::config::DEFAULT_MAX_CHAIN_KEPT_DEPTH,
             slot_save_path: String::new(),
             save_retries: lpcache::config::DEFAULT_SAVE_RETRIES,
             save_retry_delay_ms: lpcache::config::DEFAULT_SAVE_RETRY_DELAY_MS,
@@ -353,6 +369,12 @@ impl LpcacheConfig {
                 self.kv_cache.lcp_th
             ));
         }
+        if !(0.0..=1.0).contains(&self.kv_cache.skip_save_similarity_th) {
+            errors.push(format!(
+                "kv_cache.skip_save_similarity_th {} must be in 0..=1",
+                self.kv_cache.skip_save_similarity_th
+            ));
+        }
         if self.kv_cache.meta_dir.trim().is_empty() {
             warnings
                 .push("kv_cache.meta_dir is empty — the proxy would not store meta files".into());
@@ -487,8 +509,23 @@ impl LpcacheConfig {
             k.big_threshold_words.to_string(),
         ));
         v.push(("kv cache", "LCP_TH".into(), fmt_num(k.lcp_th)));
+        v.push((
+            "kv cache",
+            "SKIP_SAVE_SIMILARITY_TH".into(),
+            fmt_num(k.skip_save_similarity_th),
+        ));
         v.push(("kv cache", "META_DIR".into(), k.meta_dir.clone()));
         v.push(("kv cache", "META_MAX".into(), k.meta_max.to_string()));
+        v.push((
+            "kv cache",
+            "KV_CLEANUP_INTERVAL_SECS".into(),
+            k.kv_cleanup_interval_secs.to_string(),
+        ));
+        v.push((
+            "kv cache",
+            "MAX_CHAIN_KEPT_DEPTH".into(),
+            k.max_chain_kept_depth.to_string(),
+        ));
         v.push((
             "kv cache",
             "SAVE_RETRIES".into(),
@@ -602,8 +639,17 @@ impl LpcacheConfig {
         a.push(format!("--words-per-block {}", k.words_per_block));
         a.push(format!("--big-threshold-words {}", k.big_threshold_words));
         a.push(format!("--lcp-th {}", fmt_num(k.lcp_th)));
+        a.push(format!(
+            "--skip-save-similarity-th {}",
+            fmt_num(k.skip_save_similarity_th)
+        ));
         a.push(format!("--meta-dir {}", k.meta_dir));
         a.push(format!("--meta-max {}", k.meta_max));
+        a.push(format!(
+            "--kv-cleanup-interval-secs {}",
+            k.kv_cleanup_interval_secs
+        ));
+        a.push(format!("--max-chain-kept-depth {}", k.max_chain_kept_depth));
         a.push(format!("--save-retries {}", k.save_retries));
         a.push(format!("--save-retry-delay-ms {}", k.save_retry_delay_ms));
         let f = &self.prefilter;
@@ -700,12 +746,37 @@ impl LpcacheConfig {
         let _ = writeln!(s, "  words_per_block        {}", k.words_per_block);
         let _ = writeln!(s, "  big_threshold_words    {}", k.big_threshold_words);
         let _ = writeln!(s, "  lcp_th                 {}", fmt_num(k.lcp_th));
+        let _ = writeln!(
+            s,
+            "  skip_save_similarity_th {}",
+            fmt_num(k.skip_save_similarity_th)
+        );
         let _ = writeln!(s, "  meta_dir               {}", k.meta_dir);
         let _ = writeln!(
             s,
             "  meta_max               {}{}",
             k.meta_max,
             if k.meta_max == 0 { " (unlimited)" } else { "" }
+        );
+        let _ = writeln!(
+            s,
+            "  kv_cleanup_interval_secs {}{}",
+            k.kv_cleanup_interval_secs,
+            if k.kv_cleanup_interval_secs == 0 {
+                " (disabled)"
+            } else {
+                ""
+            }
+        );
+        let _ = writeln!(
+            s,
+            "  max_chain_kept_depth   {}{}",
+            k.max_chain_kept_depth,
+            if k.max_chain_kept_depth == 0 {
+                " (disabled)"
+            } else {
+                ""
+            }
         );
         let _ = writeln!(
             s,
@@ -802,8 +873,15 @@ impl LpcacheConfig {
             "kv_cache.words_per_block" => Some(self.kv_cache.words_per_block.to_string()),
             "kv_cache.big_threshold_words" => Some(self.kv_cache.big_threshold_words.to_string()),
             "kv_cache.lcp_th" => Some(fmt_num(self.kv_cache.lcp_th)),
+            "kv_cache.skip_save_similarity_th" => {
+                Some(fmt_num(self.kv_cache.skip_save_similarity_th))
+            }
             "kv_cache.meta_dir" => Some(self.kv_cache.meta_dir.clone()),
             "kv_cache.meta_max" => Some(self.kv_cache.meta_max.to_string()),
+            "kv_cache.kv_cleanup_interval_secs" => {
+                Some(self.kv_cache.kv_cleanup_interval_secs.to_string())
+            }
+            "kv_cache.max_chain_kept_depth" => Some(self.kv_cache.max_chain_kept_depth.to_string()),
             "kv_cache.slot_save_path" => Some(self.kv_cache.slot_save_path.clone()),
             "kv_cache.save_retries" => Some(self.kv_cache.save_retries.to_string()),
             "kv_cache.save_retry_delay_ms" => Some(self.kv_cache.save_retry_delay_ms.to_string()),
@@ -838,8 +916,11 @@ impl LpcacheConfig {
             "kv_cache.words_per_block",
             "kv_cache.big_threshold_words",
             "kv_cache.lcp_th",
+            "kv_cache.skip_save_similarity_th",
             "kv_cache.meta_dir",
             "kv_cache.meta_max",
+            "kv_cache.kv_cleanup_interval_secs",
+            "kv_cache.max_chain_kept_depth",
             "kv_cache.slot_save_path",
             "kv_cache.save_retries",
             "kv_cache.save_retry_delay_ms",
@@ -900,8 +981,17 @@ impl LpcacheConfig {
                 self.kv_cache.big_threshold_words = parse_usize(value, key)?
             }
             "kv_cache.lcp_th" => self.kv_cache.lcp_th = parse_f64(value, key)?,
+            "kv_cache.skip_save_similarity_th" => {
+                self.kv_cache.skip_save_similarity_th = parse_f64(value, key)?
+            }
             "kv_cache.meta_dir" => self.kv_cache.meta_dir = value.to_string(),
             "kv_cache.meta_max" => self.kv_cache.meta_max = parse_usize(value, key)?,
+            "kv_cache.kv_cleanup_interval_secs" => {
+                self.kv_cache.kv_cleanup_interval_secs = parse_u64(value, key)?
+            }
+            "kv_cache.max_chain_kept_depth" => {
+                self.kv_cache.max_chain_kept_depth = parse_usize(value, key)?
+            }
             "kv_cache.slot_save_path" => self.kv_cache.slot_save_path = value.to_string(),
             "kv_cache.save_retries" => self.kv_cache.save_retries = parse_usize(value, key)?,
             "kv_cache.save_retry_delay_ms" => {
@@ -997,6 +1087,10 @@ mod tests {
         assert_eq!(back.backends.len(), 1);
         assert_eq!(back.backends[0].url, lpcache::config::DEFAULT_BACKEND_URL);
         assert_eq!(back.kv_cache.lcp_th, lpcache::config::DEFAULT_LCP_TH);
+        assert_eq!(
+            back.kv_cache.skip_save_similarity_th,
+            lpcache::config::DEFAULT_SKIP_SAVE_SIMILARITY_TH
+        );
         let (errors, _) = cfg.validate();
         assert!(errors.is_empty(), "defaults must be valid: {errors:?}");
     }
@@ -1085,10 +1179,12 @@ mod tests {
         cfg.backends.clear();
         cfg.proxy.port = 0;
         cfg.kv_cache.lcp_th = 2.0;
+        cfg.kv_cache.skip_save_similarity_th = 2.0;
         let (errors, _) = cfg.validate();
         assert!(errors.iter().any(|e| e.contains("no backends")));
         assert!(errors.iter().any(|e| e.contains("port")));
         assert!(errors.iter().any(|e| e.contains("lcp_th")));
+        assert!(errors.iter().any(|e| e.contains("skip_save_similarity_th")));
 
         let mut cfg = LpcacheConfig::default();
         cfg.kv_cache.slot_save_path.clear();
@@ -1138,7 +1234,9 @@ mod tests {
         cfg.backends.push(BackendEntry::default());
         let (errors, _) = cfg.validate();
         assert!(
-            errors.iter().any(|e| e.contains("model_id") && e.contains("missing on 2")),
+            errors
+                .iter()
+                .any(|e| e.contains("model_id") && e.contains("missing on 2")),
             "{errors:?}"
         );
 
@@ -1157,7 +1255,10 @@ mod tests {
     fn backends_json_includes_model_id_when_set() {
         let mut cfg = LpcacheConfig::default();
         let json = cfg.backends_json();
-        assert!(!json.contains("model_id"), "default (empty) must be omitted: {json}");
+        assert!(
+            !json.contains("model_id"),
+            "default (empty) must be omitted: {json}"
+        );
         cfg.backends[0].model_id = "Llama-3.2-1B".into();
         let json = cfg.backends_json();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();

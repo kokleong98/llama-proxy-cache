@@ -968,7 +968,7 @@ mod tests {
     #[test]
     fn section_keys_match_the_model() {
         assert_eq!(section_keys("proxy").len(), 8);
-        assert_eq!(section_keys("kv_cache").len(), 8);
+        assert_eq!(section_keys("kv_cache").len(), 11);
         assert_eq!(section_keys("prefilter").len(), 4);
         assert_eq!(section_keys("request_log").len(), 5);
         assert_eq!(section_keys("payload_log").len(), 1);

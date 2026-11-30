@@ -19,12 +19,30 @@
 //!   still on disk (a missing meta file makes the save re-write the pair,
 //!   healing it); a ratio-1.0 *prefix* match, i.e. a multi-turn extension,
 //!   is not a self-restore and still saves)
+//! - `SKIP_SAVE_SIMILARITY_TH` (`0` = disabled; when `> 0`, a big request
+//!   that successfully restored from a candidate key skips the post-request
+//!   `action=save` + meta write when its block similarity to that candidate
+//!   exceeds the threshold — the shared block prefix's share of the
+//!   request's own blocks, `lcp / len(request blocks)`, near `1.0` when the
+//!   request only extends the candidate by a few blocks. Limiting the KV
+//!   save API calls: a near-duplicate extension's KV adds little beyond
+//!   the candidate's. `0` keeps the historical always-save behaviour)
 //! - `META_DIR` (`kv_meta`, joined to the current working directory)
 //! - `META_MAX` (10; LRU bound on the number of meta files kept,
 //!   0 = unlimited)
 //! - `STARTUP_CLEANUP_KV` (`false`; at startup corrupt `.meta.json` files
 //!   in `META_DIR` are always removed; when true, the orphan KV files of
 //!   the removed metas are removed from the slot-save dirs as well)
+//! - `KV_CLEANUP_INTERVAL_SECS` (60; seconds between periodic KV cache +
+//!   meta cleanup rounds — a background task evicts, per conversation
+//!   prefix-chain, the keys older than the newest `MAX_CHAIN_KEPT_DEPTH`
+//!   (removing their meta and KV files) and re-enforces the `META_MAX` LRU
+//!   bound while idle; `0` = the task is disabled)
+//! - `MAX_CHAIN_KEPT_DEPTH` (2; the newest keys kept per conversation
+//!   prefix-chain by that cleanup — a chain is a sequence of cached keys
+//!   of the same model where each key's block list strictly extends the
+//!   previous one's, i.e. successive turns of one conversation; `0` = the
+//!   chain-depth rule is disabled)
 //! - `SLOT_SAVE_PATH` (optional; the backend's `--slot-save-path`
 //!   directory — pruned meta files' KV files are removed from it)
 //! - `REQUEST_TIMEOUT` (600 s), `MODEL_ID` (`llama.cpp`), `PORT` (8081)
@@ -116,9 +134,23 @@ pub const DEFAULT_WORDS_PER_BLOCK: usize = 100;
 pub const DEFAULT_BIG_THRESHOLD_WORDS: usize = 500;
 pub const DEFAULT_LCP_TH: f64 = 0.1;
 pub const DEFAULT_SKIP_SAVE_ON_SELF_RESTORE: bool = true;
+/// `SKIP_SAVE_SIMILARITY_TH` default: `0` = the similarity save-skip rule
+/// is disabled (every restored big request saves). When `> 0`, a big
+/// request that successfully restored from a candidate key skips the
+/// post-request KV save + meta write when the candidate's shared block
+/// prefix covers at least this fraction of the request's blocks
+/// (the block similarity, `lcp / len(request blocks)`).
+pub const DEFAULT_SKIP_SAVE_SIMILARITY_TH: f64 = 0.0;
 pub const DEFAULT_META_DIR: &str = "kv_meta";
 pub const DEFAULT_META_MAX: usize = 10;
 pub const DEFAULT_STARTUP_CLEANUP_KV: bool = false;
+/// `KV_CLEANUP_INTERVAL_SECS` default: seconds between periodic KV cache +
+/// meta cleanup rounds (`0` = the background cleanup task is disabled).
+pub const DEFAULT_KV_CLEANUP_INTERVAL_SECS: u64 = 60;
+/// `MAX_CHAIN_KEPT_DEPTH` default: the newest keys kept per conversation
+/// prefix-chain by the periodic cleanup (`0` = the chain-depth rule is
+/// disabled).
+pub const DEFAULT_MAX_CHAIN_KEPT_DEPTH: usize = 2;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: f64 = 600.0;
 pub const DEFAULT_MODEL_ID: &str = "llama.cpp";
 pub const DEFAULT_PORT: u16 = 8081;
@@ -236,6 +268,13 @@ pub struct Config {
     /// still on disk and heals it by saving when the meta is gone). See the
     /// module docs for the exact condition.
     pub skip_save_on_self_restore: bool,
+    /// `SKIP_SAVE_SIMILARITY_TH`: when `> 0`, a big request that
+    /// successfully restored from a candidate key skips the post-request
+    /// KV save + meta write when the candidate's shared block prefix
+    /// covers at least this fraction of the request's own blocks
+    /// (`lcp / len(request blocks)`, see `hashing::block_similarity`).
+    /// `0` = disabled (the historical always-save behaviour).
+    pub skip_save_similarity_th: f64,
     pub meta_dir: PathBuf,
     /// LRU bound on the number of meta files kept (0 = unlimited).
     pub meta_max: usize,
@@ -247,6 +286,18 @@ pub struct Config {
     pub startup_cleanup_kv: bool,
     /// `SLOT_SAVE_PATH` env value (single-backend fallback only).
     pub slot_save_path: Option<PathBuf>,
+    /// `KV_CLEANUP_INTERVAL_SECS`: seconds between periodic KV cache + meta
+    /// cleanup rounds (the background task evicts, per conversation
+    /// prefix-chain, the keys older than the newest
+    /// [`Self::max_chain_kept_depth`] — meta file plus the same-named KV
+    /// files in the slot-save dirs — and re-enforces the `META_MAX` LRU
+    /// bound while idle; `0` = the task is disabled).
+    pub kv_cleanup_interval_secs: u64,
+    /// `MAX_CHAIN_KEPT_DEPTH`: the newest keys kept per conversation
+    /// prefix-chain by the periodic cleanup — a chain is a sequence of
+    /// cached keys of the same model where each key's block list strictly
+    /// extends the previous one's; `0` = the chain-depth rule is disabled.
+    pub max_chain_kept_depth: usize,
     pub request_timeout: Duration,
     pub model_id: String,
     /// `LLAMA_API_KEY`: when set, every request to the backend carries
@@ -335,10 +386,19 @@ pub struct Cli {
     pub lcp_th: Option<String>,
     /// Maps to `SKIP_SAVE_ON_SELF_RESTORE` (`true`/`false`, or `1`/`0`).
     pub skip_save_on_self_restore: Option<String>,
+    /// Maps to `SKIP_SAVE_SIMILARITY_TH` (block-similarity threshold above
+    /// which a restored big request skips its post-request KV save;
+    /// `0` = disabled).
+    pub skip_save_similarity_th: Option<String>,
     pub meta_dir: Option<String>,
     pub meta_max: Option<String>,
     /// Maps to `STARTUP_CLEANUP_KV` (`true`/`false`, or `1`/`0`).
     pub startup_cleanup_kv: Option<String>,
+    /// Maps to `KV_CLEANUP_INTERVAL_SECS` (seconds; `0` = disabled).
+    pub kv_cleanup_interval_secs: Option<String>,
+    /// Maps to `MAX_CHAIN_KEPT_DEPTH` (newest keys kept per conversation
+    /// prefix-chain; `0` = disabled).
+    pub max_chain_kept_depth: Option<String>,
     pub slot_save_path: Option<String>,
     pub request_timeout: Option<String>,
     pub model_id: Option<String>,
@@ -405,10 +465,13 @@ impl Config {
             big_threshold_words,
             lcp_th,
             skip_save_on_self_restore: DEFAULT_SKIP_SAVE_ON_SELF_RESTORE,
+            skip_save_similarity_th: DEFAULT_SKIP_SAVE_SIMILARITY_TH,
             meta_dir,
             meta_max: DEFAULT_META_MAX,
             startup_cleanup_kv: DEFAULT_STARTUP_CLEANUP_KV,
             slot_save_path: None,
+            kv_cleanup_interval_secs: DEFAULT_KV_CLEANUP_INTERVAL_SECS,
+            max_chain_kept_depth: DEFAULT_MAX_CHAIN_KEPT_DEPTH,
             request_timeout,
             model_id,
             api_key: None,
@@ -446,6 +509,20 @@ impl Config {
         self
     }
 
+    /// Override the periodic KV cleanup interval in seconds
+    /// (`KV_CLEANUP_INTERVAL_SECS`; `0` disables the background task).
+    pub fn with_kv_cleanup_interval_secs(mut self, secs: u64) -> Self {
+        self.kv_cleanup_interval_secs = secs;
+        self
+    }
+
+    /// Override the periodic cleanup's max chain kept depth
+    /// (`MAX_CHAIN_KEPT_DEPTH`; `0` disables the chain-depth rule).
+    pub fn with_max_chain_kept_depth(mut self, depth: usize) -> Self {
+        self.max_chain_kept_depth = depth;
+        self
+    }
+
     /// Override the concurrent-request coalescing flag
     /// (`COALESCE_REQUESTS`).
     pub fn with_coalesce_requests(mut self, on: bool) -> Self {
@@ -457,6 +534,13 @@ impl Config {
     /// (`SKIP_SAVE_ON_SELF_RESTORE`).
     pub fn with_skip_save_on_self_restore(mut self, on: bool) -> Self {
         self.skip_save_on_self_restore = on;
+        self
+    }
+
+    /// Override the similarity save-skip threshold
+    /// (`SKIP_SAVE_SIMILARITY_TH`; `0` disables the rule).
+    pub fn with_skip_save_similarity_th(mut self, th: f64) -> Self {
+        self.skip_save_similarity_th = th;
         self
     }
 
@@ -695,8 +779,14 @@ impl Config {
             return Err(format!(
                 "BACKENDS model_id must be set on every backend or on none — \
                  set on #{} ({}), missing on {}",
-                set.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", #"),
-                self.backends[set[0]].model_id.as_deref().unwrap_or_default(),
+                set.iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", #"),
+                self.backends[set[0]]
+                    .model_id
+                    .as_deref()
+                    .unwrap_or_default(),
                 missing.join(", ")
             ));
         }
@@ -763,14 +853,21 @@ impl Config {
                 "SKIP_SAVE_ON_SELF_RESTORE",
                 DEFAULT_SKIP_SAVE_ON_SELF_RESTORE,
             ),
+            skip_save_similarity_th: env_skip_save_similarity_th(vars),
             meta_dir,
             meta_max: env_int(vars, "META_MAX", DEFAULT_META_MAX),
-            startup_cleanup_kv: env_bool(
-                vars,
-                "STARTUP_CLEANUP_KV",
-                DEFAULT_STARTUP_CLEANUP_KV,
-            ),
+            startup_cleanup_kv: env_bool(vars, "STARTUP_CLEANUP_KV", DEFAULT_STARTUP_CLEANUP_KV),
             slot_save_path,
+            kv_cleanup_interval_secs: env_int(
+                vars,
+                "KV_CLEANUP_INTERVAL_SECS",
+                DEFAULT_KV_CLEANUP_INTERVAL_SECS as usize,
+            ) as u64,
+            max_chain_kept_depth: env_int(
+                vars,
+                "MAX_CHAIN_KEPT_DEPTH",
+                DEFAULT_MAX_CHAIN_KEPT_DEPTH,
+            ),
             request_timeout: Duration::from_secs_f64(env_float(
                 vars,
                 "REQUEST_TIMEOUT",
@@ -921,6 +1018,26 @@ fn env_result_cache_ttl(vars: &HashMap<String, String>) -> f64 {
     }
 }
 
+/// Parse `SKIP_SAVE_SIMILARITY_TH` (the block-similarity threshold of the
+/// similarity save-skip rule): like [`env_float`], but values outside
+/// `0..=1` fall back to the default with a warning (a similarity outside
+/// that range is not expressible).
+fn env_skip_save_similarity_th(vars: &HashMap<String, String>) -> f64 {
+    let n = env_float(
+        vars,
+        "SKIP_SAVE_SIMILARITY_TH",
+        DEFAULT_SKIP_SAVE_SIMILARITY_TH,
+    );
+    if !(0.0..=1.0).contains(&n) {
+        tracing::warn!(
+            "env SKIP_SAVE_SIMILARITY_TH={n} is outside 0..=1, using {DEFAULT_SKIP_SAVE_SIMILARITY_TH}"
+        );
+        DEFAULT_SKIP_SAVE_SIMILARITY_TH
+    } else {
+        n
+    }
+}
+
 /// Parse a boolean env var (`1/true/yes/on` = true, `0/false/no/off` =
 /// false; anything else warns and falls back to `default`).
 fn env_bool(vars: &HashMap<String, String>, key: &str, default: bool) -> bool {
@@ -1009,9 +1126,12 @@ impl Cli {
                 "--big-threshold-words" => cli.big_threshold_words = Some(value),
                 "--lcp-th" => cli.lcp_th = Some(value),
                 "--skip-save-on-self-restore" => cli.skip_save_on_self_restore = Some(value),
+                "--skip-save-similarity-th" => cli.skip_save_similarity_th = Some(value),
                 "--meta-dir" => cli.meta_dir = Some(value),
                 "--meta-max" => cli.meta_max = Some(value),
                 "--startup-cleanup-kv" => cli.startup_cleanup_kv = Some(value),
+                "--kv-cleanup-interval-secs" => cli.kv_cleanup_interval_secs = Some(value),
+                "--max-chain-kept-depth" => cli.max_chain_kept_depth = Some(value),
                 "--slot-save-path" => cli.slot_save_path = Some(value),
                 "--request-timeout" => cli.request_timeout = Some(value),
                 "--model-id" => cli.model_id = Some(value),
@@ -1056,9 +1176,12 @@ Options:
   --big-threshold-words <N>     BIG_THRESHOLD_WORDS  word count making a request "big" (default 500)
   --lcp-th <F>                  LCP_TH               min. shared-block ratio 0..1 to restore a cache (default 0.1)
   --skip-save-on-self-restore <BOOL>  SKIP_SAVE_ON_SELF_RESTORE  skip the post-request KV save when the request successfully restored its own key (the file already holds that state; ratio-1.0 prefix matches still save) (default true)
+  --skip-save-similarity-th <F>  SKIP_SAVE_SIMILARITY_TH  skip the post-request KV save of a restored big request when its block similarity to the restore candidate (the shared block prefix's share of the request's blocks) meets or exceeds this threshold 0..1 (limiting KV save API calls) (default 0 = disabled)
   --meta-dir <PATH>             META_DIR             meta file dir (default ./kv_meta, relative to CWD)
   --meta-max <N>                META_MAX             max meta files kept; oldest pruned (default 10, 0 = unlimited)
   --startup-cleanup-kv <BOOL>   STARTUP_CLEANUP_KV   the startup meta scan also removes the orphan KV files of removed corrupt metas (default false; the corrupt meta files themselves are always removed)
+  --kv-cleanup-interval-secs <SECS>  KV_CLEANUP_INTERVAL_SECS  seconds between periodic KV cache + meta cleanup rounds: per conversation prefix-chain, keep the newest MAX_CHAIN_KEPT_DEPTH keys (remove the older metas and their KV files) and re-enforce the META_MAX LRU bound (default 60; 0 = disabled)
+  --max-chain-kept-depth <N>    MAX_CHAIN_KEPT_DEPTH  newest keys kept per conversation prefix-chain (a sequence of cached keys where each key's block list strictly extends the previous one's — successive turns of one conversation) by the periodic cleanup (default 2; 0 = disabled)
   --slot-save-path <PATH>       SLOT_SAVE_PATH       backend --slot-save-path dir (single-backend fallback)
   --request-timeout <SECS>      REQUEST_TIMEOUT      per-request timeout to the backend (default 600)
   --model-id <ID>               MODEL_ID             model id advertised by /v1/models (default llama.cpp)
@@ -1103,6 +1226,14 @@ Notes:
     booleans accept 1/true/yes/on and 0/false/no/off
   * META_MAX=0 disables pruning; a restore of a pruned key falls back to a
     full prefill
+  * the periodic KV cleanup (KV_CLEANUP_INTERVAL_SECS, default 60; 0 =
+    disabled) runs on a background task and never blocks request
+    serving: per conversation prefix-chain (same-model keys where each
+    key's block list strictly extends the previous one's) it removes the
+    meta files — and the same-named KV files in the slot-save dirs — of
+    every key older than the newest MAX_CHAIN_KEPT_DEPTH (default 2;
+    0 = disabled), then re-enforces the META_MAX LRU bound; a later
+    request for an evicted key falls back to a full prefill and re-saves
   * at startup, corrupt .meta.json files in META_DIR (unreadable or failing
     the meta schema) are removed; with STARTUP_CLEANUP_KV=1 the orphan KV
     files of the removed metas in the slot-save dirs are removed too
@@ -1153,9 +1284,12 @@ Notes:
             ("BIG_THRESHOLD_WORDS", &self.big_threshold_words),
             ("LCP_TH", &self.lcp_th),
             ("SKIP_SAVE_ON_SELF_RESTORE", &self.skip_save_on_self_restore),
+            ("SKIP_SAVE_SIMILARITY_TH", &self.skip_save_similarity_th),
             ("META_DIR", &self.meta_dir),
             ("META_MAX", &self.meta_max),
             ("STARTUP_CLEANUP_KV", &self.startup_cleanup_kv),
+            ("KV_CLEANUP_INTERVAL_SECS", &self.kv_cleanup_interval_secs),
+            ("MAX_CHAIN_KEPT_DEPTH", &self.max_chain_kept_depth),
             ("SLOT_SAVE_PATH", &self.slot_save_path),
             ("REQUEST_TIMEOUT", &self.request_timeout),
             ("MODEL_ID", &self.model_id),
@@ -1389,10 +1523,7 @@ mod tests {
         assert!(c.validate_backends().is_ok());
 
         // single-backend fallback (no BACKENDS) -> disabled
-        let c = Config::from_env_map(&vars(&[(
-            "LLAMA_URL",
-            "http://x:9",
-        )]));
+        let c = Config::from_env_map(&vars(&[("LLAMA_URL", "http://x:9")]));
         assert_eq!(c.backends[0].model_id, None);
         assert!(!c.model_routing_enabled());
     }
@@ -1423,7 +1554,10 @@ mod tests {
             "BACKENDS",
             r#"[{"url":"http://a:1","n_slots":2,"model_id":"m1"},{"url":"http://b:2","n_slots":1,"model_id":"  "}]"#,
         )]));
-        assert!(c.validate_backends().is_err(), "blank model_id counts as unset");
+        assert!(
+            c.validate_backends().is_err(),
+            "blank model_id counts as unset"
+        );
         // empty backend list (a BACKENDS parse error) -> nothing to validate
         let c = Config::from_env_map(&vars(&[("BACKENDS", "not json")]));
         assert!(c.validate_backends().is_ok());
@@ -1636,26 +1770,62 @@ mod tests {
         // default off
         assert!(!Config::from_env_map(&HashMap::new()).startup_cleanup_kv);
         // env on / off
-        assert!(
-            Config::from_env_map(&vars(&[("STARTUP_CLEANUP_KV", "true")]))
-                .startup_cleanup_kv
-        );
-        assert!(
-            Config::from_env_map(&vars(&[("STARTUP_CLEANUP_KV", "1")])).startup_cleanup_kv
-        );
-        assert!(
-            !Config::from_env_map(&vars(&[("STARTUP_CLEANUP_KV", "0")])).startup_cleanup_kv
-        );
+        assert!(Config::from_env_map(&vars(&[("STARTUP_CLEANUP_KV", "true")])).startup_cleanup_kv);
+        assert!(Config::from_env_map(&vars(&[("STARTUP_CLEANUP_KV", "1")])).startup_cleanup_kv);
+        assert!(!Config::from_env_map(&vars(&[("STARTUP_CLEANUP_KV", "0")])).startup_cleanup_kv);
         // invalid -> default
-        assert!(
-            !Config::from_env_map(&vars(&[("STARTUP_CLEANUP_KV", "oops")]))
-                .startup_cleanup_kv
-        );
+        assert!(!Config::from_env_map(&vars(&[("STARTUP_CLEANUP_KV", "oops")])).startup_cleanup_kv);
         // CLI wins over env
-        let cli = Cli::parse(vec!["--startup-cleanup-kv".to_string(), "false".to_string()])
-            .unwrap();
+        let cli = Cli::parse(vec![
+            "--startup-cleanup-kv".to_string(),
+            "false".to_string(),
+        ])
+        .unwrap();
         let merged = cli.merged_env(&vars(&[("STARTUP_CLEANUP_KV", "1")]));
         assert!(!Config::from_env_map(&merged).startup_cleanup_kv);
+    }
+
+    #[test]
+    fn kv_cleanup_interval_and_chain_depth() {
+        // defaults
+        let cfg = Config::from_env_map(&HashMap::new());
+        assert_eq!(cfg.kv_cleanup_interval_secs, 60);
+        assert_eq!(cfg.max_chain_kept_depth, 2);
+        // env
+        let cfg = Config::from_env_map(&vars(&[
+            ("KV_CLEANUP_INTERVAL_SECS", "5"),
+            ("MAX_CHAIN_KEPT_DEPTH", "3"),
+        ]));
+        assert_eq!(cfg.kv_cleanup_interval_secs, 5);
+        assert_eq!(cfg.max_chain_kept_depth, 3);
+        // 0 disables each of them
+        assert_eq!(
+            Config::from_env_map(&vars(&[("KV_CLEANUP_INTERVAL_SECS", "0")]))
+                .kv_cleanup_interval_secs,
+            0
+        );
+        assert_eq!(
+            Config::from_env_map(&vars(&[("MAX_CHAIN_KEPT_DEPTH", "0")])).max_chain_kept_depth,
+            0
+        );
+        // invalid -> default
+        assert_eq!(
+            Config::from_env_map(&vars(&[("KV_CLEANUP_INTERVAL_SECS", "oops")]))
+                .kv_cleanup_interval_secs,
+            60
+        );
+        // CLI wins over env
+        let cli = Cli::parse(vec![
+            "--kv-cleanup-interval-secs".to_string(),
+            "1".to_string(),
+            "--max-chain-kept-depth".to_string(),
+            "5".to_string(),
+        ])
+        .unwrap();
+        let merged = cli.merged_env(&vars(&[("KV_CLEANUP_INTERVAL_SECS", "9")]));
+        let cfg = Config::from_env_map(&merged);
+        assert_eq!(cfg.kv_cleanup_interval_secs, 1);
+        assert_eq!(cfg.max_chain_kept_depth, 5);
     }
 
     #[test]

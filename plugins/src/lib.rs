@@ -67,10 +67,10 @@ pub mod builtin;
 pub mod registry;
 
 pub use api::{
-    BackendBreaker, BackendError, BackendScope, BackendStatus, Dashboard, JsonChat, LlamaBackend,
-    PayloadLogger, PostCleanup, Prefilter, PrefilterDecision, PrefilterRequest, ProxyStatus,
-    RequestLogRecord, RequestLogger, RestoreOutcome, ResultStore, SlotStatus, StreamChat,
-    format_utc,
+    BackendBreaker, BackendError, BackendScope, BackendStatus, Dashboard, JsonChat, LiveKv,
+    LlamaBackend, PayloadLogger, PostCleanup, Prefilter, PrefilterDecision, PrefilterRequest,
+    ProxyStatus, RequestLogRecord, RequestLogger, RestoreOutcome, ResultStore, SlotStatus,
+    StreamChat, format_utc,
 };
 pub use builtin::dashboard::DashboardPlugin;
 pub use builtin::llama::LlamaClient;

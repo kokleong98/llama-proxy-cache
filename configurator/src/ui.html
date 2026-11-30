@@ -117,8 +117,11 @@ footer{padding:10px 20px;color:var(--dim);font-size:12px;border-top:1px solid va
         <label>Words per block (WORDS_PER_BLOCK)<input id="f_wpb" type="number" min="1"></label>
         <label>Big threshold words (BIG_THRESHOLD_WORDS)<input id="f_big" type="number" min="1"></label>
         <label>LCP threshold 0..1 (LCP_TH)<input id="f_lcp" type="number" min="0" max="1" step="any"></label>
+        <label>Save-skip similarity 0..1 (SKIP_SAVE_SIMILARITY_TH, 0=off)<input id="f_skip_sim" type="number" min="0" max="1" step="any"></label>
         <label>Meta dir (META_DIR)<input id="f_meta_dir"></label>
         <label>Max meta files (META_MAX, 0=∞)<input id="f_meta_max" type="number" min="0"></label>
+        <label>KV cleanup interval secs (KV_CLEANUP_INTERVAL_SECS, 0=off)<input id="f_kv_cleanup_secs" type="number" min="0"></label>
+        <label>Max chain kept depth (MAX_CHAIN_KEPT_DEPTH, 0=off)<input id="f_chain_depth" type="number" min="0"></label>
         <label>Slot save path (SLOT_SAVE_PATH)<input id="f_save_path" placeholder="(single-backend fallback)"></label>
         <label>Save retries (SAVE_RETRIES)<input id="f_save_retries" type="number" min="0"></label>
         <label>Save retry delay ms (SAVE_RETRY_DELAY_MS)<input id="f_save_retry_ms" type="number" min="0"></label>
@@ -218,8 +221,11 @@ function collect() {
       words_per_block: int($('f_wpb').value),
       big_threshold_words: int($('f_big').value),
       lcp_th: num($('f_lcp').value),
+      skip_save_similarity_th: num($('f_skip_sim').value),
       meta_dir: $('f_meta_dir').value,
       meta_max: int($('f_meta_max').value),
+      kv_cleanup_interval_secs: int($('f_kv_cleanup_secs').value),
+      max_chain_kept_depth: int($('f_chain_depth').value),
       slot_save_path: $('f_save_path').value.trim(),
       save_retries: int($('f_save_retries').value),
       save_retry_delay_ms: int($('f_save_retry_ms').value)
@@ -257,8 +263,11 @@ function apply(c) {
   $('f_wpb').value = c.kv_cache.words_per_block;
   $('f_big').value = c.kv_cache.big_threshold_words;
   $('f_lcp').value = c.kv_cache.lcp_th;
+  $('f_skip_sim').value = c.kv_cache.skip_save_similarity_th;
   $('f_meta_dir').value = c.kv_cache.meta_dir;
   $('f_meta_max').value = c.kv_cache.meta_max;
+  $('f_kv_cleanup_secs').value = c.kv_cache.kv_cleanup_interval_secs;
+  $('f_chain_depth').value = c.kv_cache.max_chain_kept_depth;
   $('f_save_path').value = c.kv_cache.slot_save_path || '';
   $('f_save_retries').value = c.kv_cache.save_retries;
   $('f_save_retry_ms').value = c.kv_cache.save_retry_delay_ms;

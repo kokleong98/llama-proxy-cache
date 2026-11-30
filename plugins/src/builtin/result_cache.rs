@@ -170,10 +170,7 @@ impl ResultCache {
                     }
                     Err(e) => {
                         // Migration is best effort; the entry is still served.
-                        tracing::debug!(
-                            "result_cache_migrate_fail path={}: {e}",
-                            path.display()
-                        );
+                        tracing::debug!("result_cache_migrate_fail path={}: {e}", path.display());
                     }
                 }
                 raw
@@ -203,13 +200,7 @@ impl ResultCache {
     /// atomic: the JSON is written to a temp file in the same directory and
     /// renamed over the entry file, so a concurrent reader sees either the
     /// old or the new file, never a torn one.
-    pub fn put(
-        &self,
-        model_id: &str,
-        key: &str,
-        status: u16,
-        body: &Value,
-    ) -> std::io::Result<()> {
+    pub fn put(&self, model_id: &str, key: &str, status: u16, body: &Value) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let entry = Entry {
             status,
@@ -241,13 +232,7 @@ impl ResultStore for ResultCache {
             .map_err(|e| format!("create {}: {e}", self.dir.display()))
     }
 
-    fn store(
-        &self,
-        model_id: &str,
-        key: &str,
-        status: u16,
-        body: &Value,
-    ) -> Result<(), String> {
+    fn store(&self, model_id: &str, key: &str, status: u16, body: &Value) -> Result<(), String> {
         self.put(model_id, key, status, body)
             .map_err(|e| format!("write {}: {e}", self.path_for(model_id, key).display()))
     }
@@ -619,14 +604,13 @@ mod tests {
     fn different_models_do_not_share_entries() {
         let td = tempfile::tempdir().unwrap();
         let cache = ResultCache::new(td.path().to_path_buf(), Duration::from_secs(60));
-        cache.put("model-a", "k", 200, &json!({ "m": "a" })).unwrap();
+        cache
+            .put("model-a", "k", 200, &json!({ "m": "a" }))
+            .unwrap();
         // The same key under another model: a miss (a different file).
         assert!(cache.get("model-b", "k").is_none());
         // The original entry is untouched under its own name.
-        assert_eq!(
-            cache.get("model-a", "k"),
-            Some((200, json!({ "m": "a" })))
-        );
+        assert_eq!(cache.get("model-a", "k"), Some((200, json!({ "m": "a" }))));
     }
 
     #[tokio::test]
@@ -645,7 +629,12 @@ mod tests {
         );
         // store a result, then hit -> Serve with status + body
         cache
-            .put("backend-model", "k1", 200, &json!({ "object": "chat.completion" }))
+            .put(
+                "backend-model",
+                "k1",
+                200,
+                &json!({ "object": "chat.completion" }),
+            )
             .unwrap();
         assert_eq!(
             pf.check(&preq("k1", false)).await,
@@ -683,7 +672,12 @@ mod tests {
             Duration::from_secs(60),
         ));
         cache
-            .put("backend-model", "k1", 200, &json!({ "object": "chat.completion" }))
+            .put(
+                "backend-model",
+                "k1",
+                200,
+                &json!({ "object": "chat.completion" }),
+            )
             .unwrap();
         let pf = CachedResultPrefilter::new(Arc::clone(&cache)).with_cache_control(true);
         let no_cache = vec![("cache-control".to_string(), "no-cache".to_string())];
@@ -718,7 +712,9 @@ mod tests {
             td.path().to_path_buf(),
             Duration::from_secs(60),
         ));
-        cache.put("backend-model", "k1", 200, &json!({ "n": 1 })).unwrap();
+        cache
+            .put("backend-model", "k1", 200, &json!({ "n": 1 }))
+            .unwrap();
         // Flag off (the default): `no-cache` requests are still served.
         let pf = CachedResultPrefilter::new(Arc::clone(&cache));
         assert!(!pf.cache_control());
@@ -773,7 +769,9 @@ mod tests {
             .result_store()
             .expect("result cache plugin exposes a store");
         // The store and the prefilter share one cache instance.
-        store.store("backend-model", "k1", 200, &json!({ "n": 1 })).unwrap();
+        store
+            .store("backend-model", "k1", 200, &json!({ "n": 1 }))
+            .unwrap();
         assert_eq!(
             pf.check(&preq("k1", false)).await,
             PrefilterDecision::Serve {
@@ -866,7 +864,12 @@ mod tests {
             Duration::from_secs(60),
         ));
         cache
-            .put("backend-model", "k1", 200, &json!({ "object": "chat.completion" }))
+            .put(
+                "backend-model",
+                "k1",
+                200,
+                &json!({ "object": "chat.completion" }),
+            )
             .unwrap();
         let pf =
             CachedResultPrefilter::new(Arc::clone(&cache)).with_cleanup(Arc::new(RemoveAfterServe));
