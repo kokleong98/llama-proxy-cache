@@ -129,12 +129,12 @@ CPU validation:
 ```mermaid
 flowchart LR
     C["OpenAI-compatible clients"] --> P["lpcache :8081<br/>model-aware router<br/>prefilter chain · slot manager"]
-    G["Qwen3Guard-Gen<br/>llama-server :8010"] -. "safety verdict per request<br/>(qwen_guard prefilter)" .- P
-    P -- "model: llama-3.2-1b (any case)" --> B0["llama-server :8101<br/>model_id: Llama-3.2-1B<br/>2 slots"]
-    P -- "model: llama-3.2-1b" --> B1["llama-server :8102<br/>model_id: Llama-3.2-1B<br/>2 slots"]
-    P -- "model: qwen2.5-0.5b" --> B2["llama-server :8103<br/>model_id: Qwen2.5-0.5B<br/>2 slots"]
-    P -- "model: qwen2.5-0.5b" --> B3["llama-server :8104<br/>model_id: Qwen2.5-0.5B<br/>2 slots"]
-    P -. "model: gpt-4 → 404<br/>model not found: gpt-4<br/>(available: Llama-3.2-1B, Qwen2.5-0.5B)" .- C
+    G["Qwen3Guard-Gen<br/>llama-server :8010"] -.->|"safety verdict per request (qwen_guard prefilter)"| P
+    P -->|"model: llama-3.2-1b (any case)"| B0["llama-server :8101<br/>model_id: Llama-3.2-1B<br/>2 slots"]
+    P -->|"model: llama-3.2-1b"| B1["llama-server :8102<br/>model_id: Llama-3.2-1B<br/>2 slots"]
+    P -->|"model: qwen2.5-0.5b"| B2["llama-server :8103<br/>model_id: Qwen2.5-0.5B<br/>2 slots"]
+    P -->|"model: qwen2.5-0.5b"| B3["llama-server :8104<br/>model_id: Qwen2.5-0.5B<br/>2 slots"]
+    P -.->|"model: gpt-4 → 404 model not found (available: Llama-3.2-1B, Qwen2.5-0.5B)"| C
     B0 --> KV1["/var/kv/a — shared slot-save dir<br/>llama-3.2-1b_*.bin KV files only"]
     B1 --> KV1
     B2 --> KV2["/var/kv/b — shared slot-save dir<br/>qwen2.5-0.5b_*.bin KV files only"]

@@ -5,6 +5,7 @@ use axum::body::{Body, to_bytes};
 use lpcache::app::{AppState, router, startup_meta_cleanup};
 use lpcache::coalesce::SingleFlight;
 use lpcache::config::{BackendConf, Config, DEFAULT_STREAM_QUEUE_SIZE, RoutingPolicy};
+use lpcache::meta_store::MetaStore;
 use lpcache::mock_backend::MockLlama;
 use lpcache::plugins::registry::PluginFactory;
 use lpcache::plugins::{LlamaBackend, LlamaClient, Prefilter, ResultStore};
@@ -30,6 +31,7 @@ async fn make_state(
         DEFAULT_STREAM_QUEUE_SIZE,
         None,
         RoutingPolicy::default(),
+        0.0,
     )
     .await
 }
@@ -43,6 +45,7 @@ async fn make_state_coalesce(n_slots: usize) -> (AppState, MockLlama, tempfile::
         DEFAULT_STREAM_QUEUE_SIZE,
         None,
         RoutingPolicy::default(),
+        0.0,
     )
     .await
 }
@@ -59,6 +62,7 @@ async fn make_state_stream_queue(
         stream_queue_size,
         None,
         RoutingPolicy::default(),
+        0.0,
     )
     .await
 }
@@ -75,6 +79,7 @@ async fn make_state_coalesce_stream_queue(
         stream_queue_size,
         None,
         RoutingPolicy::default(),
+        0.0,
     )
     .await
 }
@@ -92,6 +97,7 @@ async fn make_state_prefilter(
         DEFAULT_STREAM_QUEUE_SIZE,
         Some((keywords, true)),
         RoutingPolicy::default(),
+        0.0,
     )
     .await
 }
@@ -108,6 +114,7 @@ async fn make_state_prefilter_coalesce(
         DEFAULT_STREAM_QUEUE_SIZE,
         Some((keywords, true)),
         RoutingPolicy::default(),
+        0.0,
     )
     .await
 }
@@ -134,6 +141,7 @@ async fn make_state_inner(
     stream_queue_size: usize,
     prefilter: Option<(&[&str], bool)>,
     policy: RoutingPolicy,
+    skip_save_similarity_th: f64,
 ) -> (AppState, MockLlama, tempfile::TempDir) {
     let mock = MockLlama::start(BACKEND_MODEL).await;
     let td = tempfile::tempdir().expect("tempdir");
@@ -154,7 +162,8 @@ async fn make_state_inner(
         0,
     )
     .with_coalesce_requests(coalesce)
-    .with_stream_queue_size(stream_queue_size);
+    .with_stream_queue_size(stream_queue_size)
+    .with_skip_save_similarity_th(skip_save_similarity_th);
     if let Some((keywords, case_insensitive)) = prefilter {
         cfg = cfg
             .with_prefilter_blocklist(keywords.iter().map(ToString::to_string).collect())
@@ -182,6 +191,7 @@ async fn make_state_inner(
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td)
 }
@@ -196,8 +206,16 @@ async fn make_app() -> (axum::Router, MockLlama, tempfile::TempDir) {
 /// calls land (the `key_affinity` default would skip the restore on a slot
 /// already running the key).
 async fn make_app_lru() -> (axum::Router, MockLlama, tempfile::TempDir) {
-    let (state, mock, td) =
-        make_state_inner(2, None, false, DEFAULT_STREAM_QUEUE_SIZE, None, RoutingPolicy::Lru).await;
+    let (state, mock, td) = make_state_inner(
+        2,
+        None,
+        false,
+        DEFAULT_STREAM_QUEUE_SIZE,
+        None,
+        RoutingPolicy::Lru,
+        0.0,
+    )
+    .await;
     (router(state), mock, td)
 }
 
@@ -250,6 +268,16 @@ fn get_req(uri: &str) -> axum::http::Request<Body> {
         .expect("request")
 }
 
+/// `POST {uri}` with a JSON body (the `/_control/...` operator endpoints).
+fn post_req(uri: &str, body: &Value) -> axum::http::Request<Body> {
+    axum::http::Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request")
+}
+
 /// `n` distinct words: `word0 word1 ... word{n-1}`.
 fn words(n: usize) -> String {
     (0..n)
@@ -269,6 +297,13 @@ fn expected_key(prefix: &str) -> String {
 /// the one the mock backend reports (`BACKEND_MODEL`).
 fn kv_name(key: &str) -> String {
     lpcache::hashing::kv_basename(BACKEND_MODEL, key)
+}
+
+/// Meta filename the proxy writes for `key` in these legacy tests:
+/// `{lowercase(model_id)}_{key}.meta.json` (see `hashing::meta_basename`).
+/// The bare `{key}.meta.json` name is the pre-model-prefix legacy shape.
+fn meta_name(key: &str) -> String {
+    lpcache::hashing::meta_basename(BACKEND_MODEL, key)
 }
 
 async fn read_body(resp: axum::http::Response<Body>) -> Value {
@@ -370,7 +405,7 @@ async fn nonstream_big_request_saves_and_writes_meta() {
     assert_eq!(calls.chat_bodies[0]["cache_prompt"], true);
     assert!(calls.restores.is_empty());
 
-    let meta_path = td.path().join(format!("{key}.meta.json"));
+    let meta_path = td.path().join(meta_name(&key));
     assert!(meta_path.exists(), "meta file missing: {meta_path:?}");
     let meta: Value =
         serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("read meta"))
@@ -424,10 +459,7 @@ async fn second_big_request_restores_saved_cache() {
     let key_b = expected_key(&b);
     assert_eq!(
         calls.saves,
-        vec![
-            (0usize, kv_name(&key_a)),
-            (1usize, kv_name(&key_b))
-        ]
+        vec![(0usize, kv_name(&key_a)), (1usize, kv_name(&key_b))]
     );
 }
 
@@ -476,7 +508,7 @@ async fn stream_request_passes_sse_and_saves_afterwards() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(mock.state.saves().await, vec![(0usize, kv_name(&key))]);
-    assert!(td.path().join(format!("{key}.meta.json")).exists());
+    assert!(td.path().join(meta_name(&key)).exists());
 }
 
 #[tokio::test]
@@ -596,7 +628,7 @@ async fn stream_client_cancel_aborts_upstream_over_tcp() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(mock.state.saves().await, vec![(0usize, kv_name(&key))]);
-    assert!(td.path().join(format!("{key}.meta.json")).exists());
+    assert!(td.path().join(meta_name(&key)).exists());
 }
 
 #[tokio::test]
@@ -741,6 +773,7 @@ async fn dead_backend_traffic_fails_over_to_live_backend() {
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
 
@@ -830,6 +863,7 @@ async fn connection_failure_retries_on_other_backend() {
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
 
@@ -908,6 +942,7 @@ async fn probe_recovers_cooled_down_backend() {
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
 
@@ -989,7 +1024,9 @@ async fn failing_backend_slots_do_not_pin_all_traffic() {
         Arc::clone(&c0) as Arc<dyn LlamaBackend>,
         Arc::clone(&c1) as Arc<dyn LlamaBackend>,
     ];
-    let sm = Arc::new(SlotManager::new(&cfg.backends, clients.clone()).with_routing_policy(RoutingPolicy::Lru));
+    let sm = Arc::new(
+        SlotManager::new(&cfg.backends, clients.clone()).with_routing_policy(RoutingPolicy::Lru),
+    );
     let (prefilter, result_store) = load_prefilter(&cfg);
     let state = AppState {
         config: Arc::new(cfg),
@@ -1001,6 +1038,7 @@ async fn failing_backend_slots_do_not_pin_all_traffic() {
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
 
@@ -1069,6 +1107,7 @@ async fn prune_removes_oldest_meta_and_kv_files() {
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
 
@@ -1092,7 +1131,7 @@ async fn prune_removes_oldest_meta_and_kv_files() {
 
     // META_MAX=2: the oldest entry (request 0) is pruned, meta AND KV file
     assert!(
-        !td.path().join(format!("{}.meta.json", keys[0])).exists(),
+        !td.path().join(meta_name(&keys[0])).exists(),
         "oldest meta file should be pruned"
     );
     assert!(
@@ -1101,7 +1140,7 @@ async fn prune_removes_oldest_meta_and_kv_files() {
     );
     // the two newer entries survive in both places
     for key in &keys[1..] {
-        assert!(td.path().join(format!("{key}.meta.json")).exists());
+        assert!(td.path().join(meta_name(&key)).exists());
         assert!(kv.path().join(kv_name(key)).exists());
     }
 }
@@ -1116,10 +1155,13 @@ async fn startup_scan_removes_corrupt_meta_keeps_orphan_kv_by_default() {
     let good = "g000000000000000000000000000000000000000000000000000000000000000";
     let corrupt = "c00000000000000000000000000000000000000000000000000000000000000";
     let other = "o000000000000000000000000000000000000000000000000000000000000000";
-    lpcache::hashing::write_meta(td.path(), good, "p", &["b".into()], 100, BACKEND_MODEL)
-        .unwrap();
+    lpcache::hashing::write_meta(td.path(), good, "p", &["b".into()], 100, BACKEND_MODEL).unwrap();
     std::fs::write(td.path().join(format!("{corrupt}.meta.json")), "not json").unwrap();
-    std::fs::write(td.path().join(format!("{other}.meta.json")), r#"{"key": "oops"}"#).unwrap();
+    std::fs::write(
+        td.path().join(format!("{other}.meta.json")),
+        r#"{"key": "oops"}"#,
+    )
+    .unwrap();
     for k in [good, corrupt, other] {
         std::fs::write(kv.path().join(format!("{BACKEND_MODEL}_{k}")), b"kv").unwrap();
     }
@@ -1145,9 +1187,13 @@ async fn startup_scan_removes_corrupt_meta_keeps_orphan_kv_by_default() {
     // corrupt metas gone, the good one (and its KV files) intact
     assert!(!td.path().join(format!("{corrupt}.meta.json")).exists());
     assert!(!td.path().join(format!("{other}.meta.json")).exists());
-    assert!(td.path().join(format!("{good}.meta.json")).exists());
+    assert!(td.path().join(meta_name(&good)).exists());
     // orphan KV files left in place (flag unset)
-    assert!(kv.path().join(format!("{BACKEND_MODEL}_{corrupt}")).exists());
+    assert!(
+        kv.path()
+            .join(format!("{BACKEND_MODEL}_{corrupt}"))
+            .exists()
+    );
     assert!(kv.path().join(format!("{BACKEND_MODEL}_{other}")).exists());
     assert!(kv.path().join(format!("{BACKEND_MODEL}_{good}")).exists());
     assert!(kv.path().join(good).exists());
@@ -1163,10 +1209,13 @@ async fn startup_scan_with_cleanup_flag_removes_orphan_kv() {
     let good = "g000000000000000000000000000000000000000000000000000000000000000";
     let corrupt = "c00000000000000000000000000000000000000000000000000000000000000";
     let other = "o000000000000000000000000000000000000000000000000000000000000000";
-    lpcache::hashing::write_meta(td.path(), good, "p", &["b".into()], 100, BACKEND_MODEL)
-        .unwrap();
+    lpcache::hashing::write_meta(td.path(), good, "p", &["b".into()], 100, BACKEND_MODEL).unwrap();
     std::fs::write(td.path().join(format!("{corrupt}.meta.json")), "not json").unwrap();
-    std::fs::write(td.path().join(format!("{other}.meta.json")), r#"{"key": "oops"}"#).unwrap();
+    std::fs::write(
+        td.path().join(format!("{other}.meta.json")),
+        r#"{"key": "oops"}"#,
+    )
+    .unwrap();
     for k in [good, corrupt, other] {
         std::fs::write(kv.path().join(format!("{BACKEND_MODEL}_{k}")), b"kv").unwrap();
     }
@@ -1193,11 +1242,15 @@ async fn startup_scan_with_cleanup_flag_removes_orphan_kv() {
     // corrupt metas and their orphan KV files (prefixed + legacy bare) gone
     assert!(!td.path().join(format!("{corrupt}.meta.json")).exists());
     assert!(!td.path().join(format!("{other}.meta.json")).exists());
-    assert!(!kv.path().join(format!("{BACKEND_MODEL}_{corrupt}")).exists());
+    assert!(
+        !kv.path()
+            .join(format!("{BACKEND_MODEL}_{corrupt}"))
+            .exists()
+    );
     assert!(!kv.path().join(corrupt).exists());
     assert!(!kv.path().join(format!("{BACKEND_MODEL}_{other}")).exists());
     // healthy entry untouched
-    assert!(td.path().join(format!("{good}.meta.json")).exists());
+    assert!(td.path().join(meta_name(&good)).exists());
     assert!(kv.path().join(format!("{BACKEND_MODEL}_{good}")).exists());
 }
 
@@ -1240,6 +1293,7 @@ async fn kv_cache_disabled_backend_never_saves_or_restores() {
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
 
@@ -1260,7 +1314,7 @@ async fn kv_cache_disabled_backend_never_saves_or_restores() {
         "no KV save on a kv_cache=false backend"
     );
     assert!(
-        !td.path().join(format!("{key}.meta.json")).exists(),
+        !td.path().join(meta_name(&key)).exists(),
         "no meta file written for a kv_cache=false backend"
     );
 
@@ -1317,6 +1371,7 @@ async fn kv_cache_disabled_backend_skips_stream_save() {
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
 
@@ -1355,7 +1410,7 @@ async fn kv_cache_disabled_backend_skips_stream_save() {
         "no KV save on a kv_cache=false backend (stream)"
     );
     assert!(
-        !td.path().join(format!("{key}.meta.json")).exists(),
+        !td.path().join(meta_name(&key)).exists(),
         "no meta file written for a kv_cache=false backend (stream)"
     );
 
@@ -1417,7 +1472,9 @@ async fn kv_restore_prefers_kv_enabled_backend() {
         Arc::clone(&c0) as Arc<dyn LlamaBackend>,
         Arc::clone(&c1) as Arc<dyn LlamaBackend>,
     ];
-    let sm = Arc::new(SlotManager::new(&cfg.backends, clients.clone()).with_routing_policy(RoutingPolicy::Lru));
+    let sm = Arc::new(
+        SlotManager::new(&cfg.backends, clients.clone()).with_routing_policy(RoutingPolicy::Lru),
+    );
     let (prefilter, result_store) = load_prefilter(&cfg);
     let state = AppState {
         config: Arc::new(cfg),
@@ -1429,6 +1486,7 @@ async fn kv_restore_prefers_kv_enabled_backend() {
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
 
@@ -1447,7 +1505,7 @@ async fn kv_restore_prefers_kv_enabled_backend() {
     let _ = to_bytes(resp.into_body(), usize::MAX).await;
     assert_eq!(mock0.state.saves().await.len(), 1);
     assert!(mock1.state.saves().await.is_empty());
-    assert!(td.path().join(format!("{key}.meta.json")).exists());
+    assert!(td.path().join(meta_name(&key)).exists());
 
     // request 2 (same key): the restore lookup finds the candidate and the
     // restore must be issued on the kv-enabled backend only
@@ -1510,6 +1568,7 @@ async fn restore_works_after_prune_and_pruned_key_falls_back() {
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
 
@@ -1534,10 +1593,10 @@ async fn restore_works_after_prune_and_pruned_key_falls_back() {
     let key_a = expected_key(&pa);
     let key_b = expected_key(&pb);
     assert!(
-        !td.path().join(format!("{key_a}.meta.json")).exists(),
+        !td.path().join(meta_name(&key_a)).exists(),
         "A must be pruned after the 3rd save"
     );
-    assert!(td.path().join(format!("{key_b}.meta.json")).exists());
+    assert!(td.path().join(meta_name(&key_b)).exists());
     assert!(!kv.path().join(kv_name(&key_a)).exists());
     assert!(kv.path().join(kv_name(&key_b)).exists());
 
@@ -1600,7 +1659,7 @@ async fn restore_works_after_prune_and_pruned_key_falls_back() {
     assert_eq!(calls.restores, vec![(0usize, kv_name(&key_b))]);
     drop(calls);
     assert!(
-        td.path().join(format!("{key_a}.meta.json")).exists(),
+        td.path().join(meta_name(&key_a)).exists(),
         "A must be re-saved after the fallback prefill"
     );
     assert!(kv.path().join(kv_name(&key_a)).exists());
@@ -1660,6 +1719,7 @@ async fn key_affinity_avoids_redundant_restore() {
             request_log: None,
             payload_log: None,
             dashboard: None,
+            meta_store: Arc::new(MetaStore::new()),
         };
         (state, mock, kv, td)
     }
@@ -1755,6 +1815,7 @@ async fn restore_touches_lru_timestamp_so_prune_keeps_hot_entry() {
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
 
@@ -1778,7 +1839,7 @@ async fn restore_touches_lru_timestamp_so_prune_keeps_hot_entry() {
     let key_a = expected_key(&pa);
     let key_b = expected_key(&pb);
     let key_c = expected_key(&pc);
-    assert!(!td.path().join(format!("{key_a}.meta.json")).exists());
+    assert!(!td.path().join(meta_name(&key_a)).exists());
 
     // B + a short tail -> candidate key_b; the LRU pick is the slot that
     // already runs key_b (B's own save) -> the restore is skipped (no
@@ -1800,11 +1861,11 @@ async fn restore_touches_lru_timestamp_so_prune_keeps_hot_entry() {
     // the restore bumped B's timestamp -> the post-save prune evicts C
     // (the true oldest) and the just-restored B survives
     assert!(
-        td.path().join(format!("{key_b}.meta.json")).exists(),
+        td.path().join(meta_name(&key_b)).exists(),
         "a just-restored entry must survive its own post-save prune"
     );
     assert!(
-        !td.path().join(format!("{key_c}.meta.json")).exists(),
+        !td.path().join(meta_name(&key_c)).exists(),
         "the true oldest entry (C) must be pruned instead"
     );
     let n_meta = std::fs::read_dir(td.path())
@@ -2067,7 +2128,7 @@ async fn stream_queue_size_one_delivers_full_stream() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(mock.state.saves().await, vec![(0usize, kv_name(&key))]);
-    assert!(td.path().join(format!("{key}.meta.json")).exists());
+    assert!(td.path().join(meta_name(&key)).exists());
 }
 
 #[tokio::test]
@@ -2364,6 +2425,7 @@ async fn make_state_result_cache(
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td, td_rc)
 }
@@ -2528,6 +2590,7 @@ async fn make_state_result_cache_streaming(
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td, td_rc)
 }
@@ -2657,6 +2720,7 @@ async fn make_state_result_cache_cache_control(
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td, td_rc)
 }
@@ -2805,6 +2869,7 @@ async fn keyword_blocklist_rejects_before_result_cache_serves() {
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     // Pre-populate the cache for the blocked prompt's key (a blocked
     // request can never store a result itself).
@@ -2813,7 +2878,12 @@ async fn keyword_blocklist_rejects_before_result_cache_serves() {
         .result_store
         .as_ref()
         .expect("result store")
-        .store(BACKEND_MODEL, &key, 200, &json!({ "object": "chat.completion" }))
+        .store(
+            BACKEND_MODEL,
+            &key,
+            200,
+            &json!({ "object": "chat.completion" }),
+        )
         .unwrap();
     let app = router(state);
     let body = json!({
@@ -2865,7 +2935,9 @@ async fn make_state_with_save_dir(
         LlamaClient::new(&cfg.backends[0].url, cfg.request_timeout, None).expect("client"),
     );
     let clients: Vec<Arc<dyn LlamaBackend>> = vec![Arc::clone(&client) as Arc<dyn LlamaBackend>];
-    let sm = Arc::new(SlotManager::new(&cfg.backends, clients.clone()).with_routing_policy(RoutingPolicy::Lru));
+    let sm = Arc::new(
+        SlotManager::new(&cfg.backends, clients.clone()).with_routing_policy(RoutingPolicy::Lru),
+    );
     let (prefilter, result_store) = load_prefilter(&cfg);
     let state = AppState {
         config: Arc::new(cfg),
@@ -2877,6 +2949,7 @@ async fn make_state_with_save_dir(
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td)
 }
@@ -2907,7 +2980,7 @@ async fn restore_rejected_cleans_up_stale_meta() {
     });
     let resp = app.clone().oneshot(post_json(&body)).await.expect("resp");
     assert_eq!(resp.status(), 200);
-    assert!(td.path().join(format!("{key1}.meta.json")).exists());
+    assert!(td.path().join(meta_name(&key1)).exists());
     assert!(kv.path().join(kv_name(&key1)).exists());
 
     // 2) orphan key1's meta and make the backend reject restores
@@ -2924,10 +2997,10 @@ async fn restore_rejected_cleans_up_stale_meta() {
     let resp = app.clone().oneshot(post_json(&body2)).await.expect("resp");
     assert_eq!(resp.status(), 200);
     assert!(
-        !td.path().join(format!("{key1}.meta.json")).exists(),
+        !td.path().join(meta_name(&key1)).exists(),
         "stale meta must be removed after a rejected restore"
     );
-    assert!(td.path().join(format!("{key2}.meta.json")).exists());
+    assert!(td.path().join(meta_name(&key2)).exists());
     assert!(kv.path().join(kv_name(&key2)).exists());
 
     // 4) same request again: key2's restore is rejected too, but its KV
@@ -2935,7 +3008,7 @@ async fn restore_rejected_cleans_up_stale_meta() {
     let resp = app.clone().oneshot(post_json(&body2)).await.expect("resp");
     assert_eq!(resp.status(), 200);
     assert!(
-        td.path().join(format!("{key2}.meta.json")).exists(),
+        td.path().join(meta_name(&key2)).exists(),
         "meta with a present KV file must be kept on a rejected restore"
     );
 
@@ -2967,8 +3040,8 @@ async fn restore_rejected_cleans_up_stale_meta() {
     });
     let resp = app.clone().oneshot(post_json(&body3)).await.expect("resp");
     assert_eq!(resp.status(), 200);
-    assert!(!td.path().join(format!("{key2}.meta.json")).exists());
-    assert!(td.path().join(format!("{key3}.meta.json")).exists());
+    assert!(!td.path().join(meta_name(&key2)).exists());
+    assert!(td.path().join(meta_name(&key3)).exists());
 }
 
 #[tokio::test]
@@ -3011,6 +3084,7 @@ async fn restore_rejected_keeps_meta_when_save_dir_unvisible() {
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
 
@@ -3023,7 +3097,7 @@ async fn restore_rejected_keeps_meta_when_save_dir_unvisible() {
     });
     let resp = app.clone().oneshot(post_json(&body)).await.expect("resp");
     assert_eq!(resp.status(), 200);
-    assert!(td.path().join(format!("{key1}.meta.json")).exists());
+    assert!(td.path().join(meta_name(&key1)).exists());
 
     mock.state.restore_status.store(400, Ordering::SeqCst);
     let tail = format!("{prefix} tail words");
@@ -3035,7 +3109,7 @@ async fn restore_rejected_keeps_meta_when_save_dir_unvisible() {
     let resp = app.clone().oneshot(post_json(&body2)).await.expect("resp");
     assert_eq!(resp.status(), 200);
     assert!(
-        td.path().join(format!("{key1}.meta.json")).exists(),
+        td.path().join(meta_name(&key1)).exists(),
         "meta must be kept when the slot-save dir is not visible locally"
     );
 }
@@ -3098,6 +3172,7 @@ async fn make_state_request_log(
         request_log: Some(request_log),
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td, log_path)
 }
@@ -3151,7 +3226,8 @@ fn parse_xlf(content: &str) -> (Vec<String>, Vec<std::collections::HashMap<Strin
 
 #[tokio::test]
 async fn request_log_writes_xlf_record() {
-    let (state, _mock, _td, log_path) = make_state_request_log(0, 5, RoutingPolicy::default()).await; // 0 = no rotation
+    let (state, _mock, _td, log_path) =
+        make_state_request_log(0, 5, RoutingPolicy::default()).await; // 0 = no rotation
     let app = router(state);
     let body = json!({
         "model": "m1",
@@ -3254,7 +3330,10 @@ async fn request_log_writes_xlf_record() {
 async fn request_log_records_restore_candidate_and_lcp_ratio() {
     // The XLF record carries the restore decision the LCP scan made: the
     // best candidate key it picked (which differs from the request's own
-    // key for a closest-prefix match) and the LCP ratio.
+    // key for a closest-prefix match), the LCP ratio (the selection
+    // metric, `lcp / min(both)`) and the save-sim (the
+    // `SKIP_SAVE_SIMILARITY_TH` metric, `lcp / len(request blocks)` —
+    // below 1.0 for a prefix extension).
     let (state, _mock, _td, log_path) = make_state_request_log(0, 5, RoutingPolicy::Lru).await;
     let app = router(state);
     let a = words(600);
@@ -3297,6 +3376,7 @@ async fn request_log_records_restore_candidate_and_lcp_ratio() {
     assert_eq!(rec1["lpcache-restored"], "-", "no restore attempt");
     assert_eq!(rec1["lpcache-restore-candidate"], "-", "no candidate yet");
     assert_eq!(rec1["lpcache-lcp-ratio"], "-", "no candidate yet");
+    assert_eq!(rec1["lpcache-save-sim"], "-", "no candidate yet");
     // 2nd request: the candidate is the first request's key (differs from
     // the request's own key — a closest-prefix match), ratio 1.000.
     let rec2 = &records[1];
@@ -3307,6 +3387,11 @@ async fn request_log_records_restore_candidate_and_lcp_ratio() {
     );
     assert_eq!(rec2["lpcache-restore-candidate"], &expected_key(&a)[..16]);
     assert_eq!(rec2["lpcache-lcp-ratio"], "1.000");
+    // The save-sim is the shared prefix's share of the REQUEST's blocks:
+    // the candidate covers 6 of the request's 7 blocks (the request
+    // extends it by a partial 7th block) -> 6/7 = 0.857, NOT 1.000 like
+    // the selection ratio.
+    assert_eq!(rec2["lpcache-save-sim"], "0.857");
     assert_eq!(rec2["lpcache-restored"], "true");
     assert_eq!(rec2["lpcache-restore-call"], "ok");
 }
@@ -3315,7 +3400,8 @@ async fn request_log_records_restore_candidate_and_lcp_ratio() {
 async fn request_log_stream_writes_perf_fields() {
     // Streaming: the proxy-side ttft is measured by the reader; the
     // backend `usage`/`timings` arrive in the stream's final chunk.
-    let (state, _mock, _td, log_path) = make_state_request_log(0, 5, RoutingPolicy::default()).await;
+    let (state, _mock, _td, log_path) =
+        make_state_request_log(0, 5, RoutingPolicy::default()).await;
     let app = router(state);
     let body = json!({
         "model": "m1",
@@ -3350,7 +3436,8 @@ async fn request_log_stream_writes_perf_fields() {
 
 #[tokio::test]
 async fn request_log_stream_request_counts_delivered_bytes() {
-    let (state, _mock, _td, log_path) = make_state_request_log(0, 5, RoutingPolicy::default()).await;
+    let (state, _mock, _td, log_path) =
+        make_state_request_log(0, 5, RoutingPolicy::default()).await;
     let app = router(state);
     let body = json!({
         "model": "m1",
@@ -3381,7 +3468,8 @@ async fn request_log_stream_request_counts_delivered_bytes() {
 
 #[tokio::test]
 async fn request_log_logs_failed_request_without_pipeline() {
-    let (state, _mock, _td, log_path) = make_state_request_log(0, 5, RoutingPolicy::default()).await;
+    let (state, _mock, _td, log_path) =
+        make_state_request_log(0, 5, RoutingPolicy::default()).await;
     let app = router(state);
     // Invalid JSON: the handler fails before it builds the pipeline view,
     // so the record still exists (the middleware logs it) with the
@@ -3411,7 +3499,8 @@ async fn request_log_rotates_and_bounds_keep() {
     // max_bytes small enough that a few records rotate the file (the 33
     // field names make each file header large, so the threshold sits
     // between one and a few records); keep=2 caps the rotated generations.
-    let (state, _mock, _td, log_path) = make_state_request_log(2048, 2, RoutingPolicy::default()).await;
+    let (state, _mock, _td, log_path) =
+        make_state_request_log(2048, 2, RoutingPolicy::default()).await;
     let app = router(state);
     let body = json!({
         "model": "m1",
@@ -3518,6 +3607,7 @@ async fn make_state_dashboard(
         request_log: None,
         payload_log: None,
         dashboard: Some(dashboard),
+        meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td)
 }
@@ -3788,7 +3878,8 @@ async fn dashboard_page_charts_draw_bar_figures_and_baseline() {
 
 #[tokio::test]
 async fn dashboard_counters_update_after_requests() {
-    let (state, _mock, _td) = make_state_dashboard(json!({ "refresh_ms": 750 }), true, RoutingPolicy::default()).await;
+    let (state, _mock, _td) =
+        make_state_dashboard(json!({ "refresh_ms": 750 }), true, RoutingPolicy::default()).await;
     let app = router(state);
 
     // A successful chat request.
@@ -4158,6 +4249,7 @@ async fn dashboard_coalesced_scopes_track_group_records() {
         request_log: None,
         payload_log: None,
         dashboard: Some(dashboard),
+        meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
 
@@ -4289,6 +4381,7 @@ async fn dashboard_routes_excluded_from_request_log_and_aggregates() {
         request_log: Some(request_log),
         payload_log: None,
         dashboard: Some(dashboard),
+        meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
 
@@ -4344,7 +4437,8 @@ async fn dashboard_routes_excluded_from_request_log_and_aggregates() {
 
 #[tokio::test]
 async fn dashboard_custom_path() {
-    let (state, _mock, _td) = make_state_dashboard(json!({ "path": "/stats" }), true, RoutingPolicy::default()).await;
+    let (state, _mock, _td) =
+        make_state_dashboard(json!({ "path": "/stats" }), true, RoutingPolicy::default()).await;
     let app = router(state);
 
     let resp = app.clone().oneshot(get_req("/stats")).await.expect("resp");
@@ -4431,16 +4525,173 @@ async fn dashboard_restores_report_the_api_call_duration() {
     assert!(s1 >= 0.0 && s2 >= 0.0);
     // The KV Cache tab's per-key entry tallies the restored requests and
     // sums their restore API call durations; its save total is the sum of
-    // both requests' save durations.
+    // both requests' save durations (compared with a tolerance — both are
+    // sums of wall-clock sub-millisecond durations, and exact f64 equality
+    // has flaked by a ulp under parallel test load).
     let kv = v["kv_cache"].as_array().unwrap();
     assert_eq!(kv.len(), 1);
     assert_eq!(kv[0]["count"], 1);
+    // The live-slot tag (the proxy's in-memory meta mirror): req2's
+    // restore + save left the key's KV running on the second slot, so
+    // the tag reports backend 0 / slot 1 (the merge keeps the newest
+    // tag — req1's save had tagged slot 0 with the same key).
+    assert_eq!(kv[0]["live_backend"], 0);
+    assert_eq!(kv[0]["live_slot"], 1);
     assert!(
         kv[0]["restore_ms"].as_f64().is_some_and(|ms| ms >= 0.0),
         "kv restore total: {:?}",
         kv[0]
     );
-    assert_eq!(kv[0]["save_ms"].as_f64(), Some(s1 + s2));
+    let total_save = kv[0]["save_ms"].as_f64().expect("kv save total");
+    assert!(
+        (total_save - (s1 + s2)).abs() <= 1e-6,
+        "kv save total {total_save:?} != s1 + s2 = {s1:?} + {s2:?}"
+    );
+}
+
+#[tokio::test]
+async fn dashboard_kv_cache_rows_carry_the_full_key_for_pin_control() {
+    // The KV Cache tab's pin control needs each row's key in its full
+    // 64-hex form (the pin endpoint rejects the 16-char log form): the
+    // stats payload carries `key_full` per row, and POSTing it to
+    // `/_control/meta/pin|unpin` flips the row's `pinned` marker on the
+    // next poll.
+    let (state, _mock, _td) = make_state_dashboard(json!({}), true, RoutingPolicy::Lru).await;
+    // `state` outlives the router (the cleanup simulation below resyncs
+    // its meta store), so the router gets a clone.
+    let app = router(state.clone());
+
+    let body = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{ "role": "user", "content": words(600) }]
+    });
+    for _ in 0..2 {
+        let resp = app.clone().oneshot(post_json(&body)).await.expect("resp");
+        assert_eq!(resp.status(), 200);
+        read_body(resp).await; // dropping the body records the request
+    }
+
+    // The KV Cache tab row carries the key in full: the 64-hex sha256 the
+    // proxy computes for the conversation, and the row's `key` is its
+    // first 16 hex chars.
+    let resp = app
+        .clone()
+        .oneshot(get_req("/dashboard/api/stats"))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    let v = read_body(resp).await;
+    let kv = v["kv_cache"].as_array().unwrap();
+    assert_eq!(kv.len(), 1);
+    let key_full = kv[0]["key_full"]
+        .as_str()
+        .expect("key_full on row")
+        .to_string();
+    assert_eq!(key_full.len(), 64);
+    assert_eq!(key_full, expected_key(&words(600)));
+    assert_eq!(kv[0]["key"], &key_full[..16]);
+    assert_eq!(kv[0]["pinned"], false);
+    // the pin precheck: the row's meta file exists (the save wrote it),
+    // so the page renders an active pin button (exact full-key match
+    // against the proxy's mirror of META_DIR).
+    assert_eq!(kv[0]["meta_exists"], true);
+
+    // Pin via the operator endpoint with the row's full key (what the
+    // page's `kvPin` does)...
+    let resp = app
+        .clone()
+        .oneshot(post_req("/_control/meta/pin", &json!({ "key": key_full })))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(read_body(resp).await["pinned"], true);
+
+    // ...and the row's marker flips on the next poll (the page re-polls
+    // right after a successful pin).
+    let resp = app
+        .clone()
+        .oneshot(get_req("/dashboard/api/stats"))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(read_body(resp).await["kv_cache"][0]["pinned"], true);
+
+    // Unpin restores cleanup eligibility.
+    let resp = app
+        .clone()
+        .oneshot(post_req(
+            "/_control/meta/unpin",
+            &json!({ "key": key_full }),
+        ))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    let resp = app
+        .clone()
+        .oneshot(get_req("/dashboard/api/stats"))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(read_body(resp).await["kv_cache"][0]["pinned"], false);
+
+    // Simulate the entry being cleaned up (what the META_MAX LRU /
+    // chain-depth passes do): remove the meta file and re-sync the
+    // in-memory mirror. The row's pin precheck must flip to
+    // `meta_exists: false` (the page renders a DISABLED button, so a
+    // click can no longer throw), and pinning it now is a 404 with a
+    // message explaining why.
+    let meta_path =
+        lpcache::hashing::locate_meta(&state.config.meta_dir, &state.config.model_id, &key_full)
+            .expect("meta on disk");
+    std::fs::remove_file(&meta_path).expect("remove meta");
+    state.meta_store.resync(&state.config.meta_dir);
+
+    let resp = app
+        .clone()
+        .oneshot(get_req("/dashboard/api/stats"))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(read_body(resp).await["kv_cache"][0]["meta_exists"], false);
+
+    let resp = app
+        .clone()
+        .oneshot(post_req("/_control/meta/pin", &json!({ "key": key_full })))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 404);
+    let v = read_body(resp).await;
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("no meta file for this key"),
+        "actionable 404 body"
+    );
+
+    // The page itself wires the pin control: the JS POSTs the row's full
+    // key to the proxy's own operator endpoints (same-origin; `/_control/`
+    // traffic is excluded from the request log and the aggregates).
+    let resp = app
+        .clone()
+        .oneshot(get_req("/dashboard"))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    let html = String::from_utf8(
+        to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body")
+            .to_vec(),
+    )
+    .expect("utf8");
+    assert!(html.contains("kvPin("), "pin control JS");
+    assert!(html.contains("/_control/meta/pin"), "pin endpoint wired in");
+    assert!(
+        html.contains("/_control/meta/unpin"),
+        "unpin endpoint wired in"
+    );
 }
 
 #[tokio::test]
@@ -4505,6 +4756,213 @@ async fn self_restore_skips_the_kv_save_by_default() {
     assert_eq!(kv.len(), 1);
     assert_eq!(kv[0]["count"], 1);
     assert_eq!(kv[0]["save_ms"].as_f64(), Some(s1));
+}
+
+#[tokio::test]
+async fn skipped_save_writes_no_meta_to_disk_or_store() {
+    // Proves the write-through rule on a skipped save: when a self-restore
+    // skips the KV save, the meta write is skipped with it — neither the
+    // meta file on disk nor the in-memory MetaStore gains an entry (and no
+    // new slot tag is written; the key's entry survives only because it was
+    // saved by the first request).
+    let (state, mock, _td) = make_state(2, None).await;
+    let app = router(state.clone());
+    let model = "llama.cpp";
+
+    let body = json!({
+        "model": BACKEND_MODEL,
+        "stream": false,
+        "messages": [{ "role": "user", "content": words(600) }]
+    });
+    // req1: no saved cache -> full prefill -> KV save + meta write.
+    let resp = app.clone().oneshot(post_json(&body)).await.expect("resp");
+    assert_eq!(resp.status(), 200);
+    read_body(resp).await;
+    let saves1 = mock.state.saves().await.len();
+    let store_len1 = state.meta_store.len();
+    let disk1 = lpcache::hashing::scan_all_meta(&state.config.meta_dir).len();
+    assert_eq!(
+        (saves1, store_len1, disk1),
+        (1, 1, 1),
+        "req1 must save once"
+    );
+    let key1 = lpcache::hashing::scan_all_meta(&state.config.meta_dir)[0]
+        .key
+        .clone();
+
+    // req2 (same key): self-restore -> the save (and its meta write) is
+    // skipped.
+    let resp = app.clone().oneshot(post_json(&body)).await.expect("resp");
+    assert_eq!(resp.status(), 200);
+    read_body(resp).await;
+    assert_eq!(
+        mock.state.saves().await.len(),
+        saves1,
+        "self-restore re-saved"
+    );
+
+    // The skipped save wrote no meta: neither on disk nor in the store.
+    assert!(
+        lpcache::hashing::meta_exists(&state.config.meta_dir, model, &key1),
+        "req1's meta must still be on disk"
+    );
+    assert_eq!(
+        lpcache::hashing::scan_all_meta(&state.config.meta_dir).len(),
+        disk1,
+        "skipped save wrote a meta file"
+    );
+    assert_eq!(
+        state.meta_store.len(),
+        store_len1,
+        "skipped save inserted a store entry"
+    );
+    // The only store entry is still req1's key (a skip never re-tags: the
+    // slot already ran it from the restore — the tag came from the
+    // successful restore, not from a save).
+    let snap = state.meta_store.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].key, key1);
+    assert!(
+        state.meta_store.live_slot(&key1).is_some(),
+        "restore must have tagged the slot"
+    );
+}
+
+#[tokio::test]
+async fn pin_endpoint_protects_entry_from_lru_prune() {
+    // E2E for the KV cache pin (the operator pin): `POST /_control/meta/pin`
+    // persists `pinned: true` into the meta file (disk first — it survives a
+    // restart) and mirrors it into the in-memory store; a pinned entry then
+    // survives the `META_MAX` LRU prune (`prune_meta` never removes it, and
+    // it does not count toward the bound).
+    let (state, _mock, _td) = make_state(2, None).await;
+    let app = router(state.clone());
+    let model = BACKEND_MODEL;
+    let key = expected_key("pin me");
+
+    // Unknown key -> 404 (no meta file to pin).
+    let resp = app
+        .clone()
+        .oneshot(post_req(
+            "/_control/meta/pin",
+            &json!({ "key": expected_key("nope") }),
+        ))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 404);
+
+    // Seed the meta file on disk (a save would normally do this).
+    lpcache::hashing::write_meta(
+        &state.config.meta_dir,
+        &key,
+        "pin me",
+        &["b".into()],
+        100,
+        model,
+    )
+    .expect("write meta");
+    // The store is still cold (the write went straight to disk): the pin
+    // must mirror the flag even before the next resync.
+    assert!(state.meta_store.is_empty());
+
+    // Pin.
+    let resp = app
+        .clone()
+        .oneshot(post_req("/_control/meta/pin", &json!({ "key": key })))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    let v = read_body(resp).await;
+    assert_eq!(v["key"], key);
+    assert_eq!(v["pinned"], true);
+
+    // Disk carries the flag (write-through: disk first)...
+    let on_disk = lpcache::hashing::scan_all_meta(&state.config.meta_dir)
+        .into_iter()
+        .find(|m| m.key == key)
+        .expect("meta on disk");
+    assert!(on_disk.pinned);
+    // ...and the in-memory store mirrors it (is_pinned + pinned_keys).
+    assert!(state.meta_store.is_pinned(&key));
+    assert_eq!(state.meta_store.pinned_keys(), vec![key.clone()]);
+
+    // LRU prune: the pinned entry survives (it also does not count toward
+    // the bound — with max=1 and one pinned file, nothing is pruned).
+    let pruned = lpcache::hashing::prune_meta(&state.config.meta_dir, 1);
+    assert!(pruned.is_empty(), "pinned entry was pruned: {pruned:?}");
+    assert!(lpcache::hashing::meta_exists(
+        &state.config.meta_dir,
+        model,
+        &key
+    ));
+
+    // Unpin -> 200: the flag clears on disk and in the store, and the
+    // entry is back in the LRU pool — with a second, OLDER unpinned file
+    // and max=1, the older one prunes while this one (the newer) stays.
+    let older_key = expected_key("older unpinned");
+    lpcache::hashing::write_meta(
+        &state.config.meta_dir,
+        &older_key,
+        "older",
+        &["b".into()],
+        100,
+        model,
+    )
+    .expect("write meta");
+    // Give the older file an older timestamp (the LRU "oldest" key).
+    let older_path = state
+        .config
+        .meta_dir
+        .join(lpcache::hashing::meta_basename(model, &older_key));
+    let mut older_meta: lpcache::hashing::Meta =
+        serde_json::from_str(&std::fs::read_to_string(&older_path).expect("read")).expect("meta");
+    older_meta.timestamp = 1.0;
+    lpcache::hashing::write_meta_meta(&state.config.meta_dir, &older_meta).expect("write meta");
+
+    let resp = app
+        .clone()
+        .oneshot(post_req("/_control/meta/unpin", &json!({ "key": key })))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    let v = read_body(resp).await;
+    assert_eq!(v["pinned"], false);
+    assert!(!state.meta_store.is_pinned(&key));
+    assert!(state.meta_store.pinned_keys().is_empty());
+    let on_disk = lpcache::hashing::scan_all_meta(&state.config.meta_dir)
+        .into_iter()
+        .find(|m| m.key == key)
+        .expect("meta on disk");
+    assert!(!on_disk.pinned);
+    // Now that it is unpinned again, the LRU prune treats it as a normal
+    // entry: the older (unpinned) file is pruned, this one stays.
+    let pruned = lpcache::hashing::prune_meta(&state.config.meta_dir, 1);
+    assert_eq!(pruned, vec![(older_key.clone(), model.to_string())]);
+    assert!(lpcache::hashing::meta_exists(
+        &state.config.meta_dir,
+        model,
+        &key
+    ));
+}
+
+#[tokio::test]
+async fn pin_endpoint_rejects_malformed_body() {
+    let (state, _mock, _td) = make_state(2, None).await;
+    let app = router(state);
+    // missing key / empty key / non-string key -> 400
+    for body in [json!({}), json!({ "key": "" }), json!({ "key": 42 })] {
+        let resp = app
+            .clone()
+            .oneshot(post_req("/_control/meta/pin", &body))
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), 400, "body {body} must be a 400");
+        let v = read_body(resp).await;
+        assert!(
+            v["error"].as_str().is_some(),
+            "body {body} must carry an error"
+        );
+    }
 }
 
 #[tokio::test]
@@ -4593,6 +5051,129 @@ async fn warm_self_restore_heals_missing_meta() {
     assert_eq!(metas.len(), 1, "meta file not re-written by the heal save");
 }
 
+/// Count the `.meta.json` files in the state's meta dir (the test's
+/// `META_DIR` tempdir).
+fn count_metas(td: &tempfile::TempDir) -> usize {
+    std::fs::read_dir(td.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(".meta.json"))
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn skip_save_similarity_th_skips_high_similarity_extension() {
+    // `SKIP_SAVE_SIMILARITY_TH=0.8`: req1 (600 words = 6 blocks) saves its
+    // KV. req2 extends it by 50 words (7 blocks, lcp 6 — block similarity
+    // 6/7 ≈ 0.857 > 0.8): the restore succeeds (warm — the single slot
+    // already runs the candidate, no backend call), but the post-request
+    // save + meta write are skipped: the new KV adds little beyond the
+    // candidate's, so the KV save API call is saved.
+    let (state, mock, td) = make_state_inner(
+        1,
+        None,
+        false,
+        DEFAULT_STREAM_QUEUE_SIZE,
+        None,
+        RoutingPolicy::default(),
+        0.8,
+    )
+    .await;
+    let app = router(state);
+
+    let req1 = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{ "role": "user", "content": words(600) }]
+    });
+    let resp = app.clone().oneshot(post_json(&req1)).await.expect("resp");
+    assert_eq!(resp.status(), 200);
+    let _ = to_bytes(resp.into_body(), usize::MAX).await;
+    assert_eq!(mock.state.saves().await.len(), 1, "req1 must save");
+
+    // req2: a strict prefix extension of req1 (first 600 words identical).
+    let req2 = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{ "role": "user", "content": words(650) }]
+    });
+    let resp = app.clone().oneshot(post_json(&req2)).await.expect("resp");
+    assert_eq!(resp.status(), 200);
+    let _ = to_bytes(resp.into_body(), usize::MAX).await;
+    assert_eq!(
+        mock.state.saves().await.len(),
+        1,
+        "high-similarity extension re-saved (sim 6/7 > 0.8)"
+    );
+    // The restore was the warm (already-running) no-op — no backend call.
+    assert!(
+        mock.state.restores().await.is_empty(),
+        "warm restore made an API call: {:?}",
+        mock.state.restores().await
+    );
+    // The meta write is part of the skip: only req1's meta is on disk.
+    assert_eq!(count_metas(&td), 1, "skipped save must not write a meta");
+}
+
+#[tokio::test]
+async fn skip_save_similarity_th_equality_skips() {
+    // The skip fires when the similarity *meets or exceeds* the
+    // threshold (`>=`): with `th = 6/7` exactly the extension's block
+    // similarity (lcp 6 of 7 request blocks), the save is skipped.
+    let (state, mock, td) = make_state_inner(
+        1,
+        None,
+        false,
+        DEFAULT_STREAM_QUEUE_SIZE,
+        None,
+        RoutingPolicy::default(),
+        6.0 / 7.0,
+    )
+    .await;
+    let app = router(state);
+
+    for n in [600, 650] {
+        let body = json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{ "role": "user", "content": words(n) }]
+        });
+        let resp = app.clone().oneshot(post_json(&body)).await.expect("resp");
+        assert_eq!(resp.status(), 200, "request {n}");
+        let _ = to_bytes(resp.into_body(), usize::MAX).await;
+    }
+    assert_eq!(
+        mock.state.saves().await.len(),
+        1,
+        "sim == th must skip (inclusive >=)"
+    );
+    // The meta write is part of the skip: only req1's meta is on disk.
+    assert_eq!(count_metas(&td), 1, "skipped save must not write a meta");
+}
+
+#[tokio::test]
+async fn skip_save_similarity_th_zero_keeps_always_save() {
+    // `SKIP_SAVE_SIMILARITY_TH=0` (the default): the rule is disabled and a
+    // high-similarity extension saves as before.
+    let (state, mock, _td) = make_state(1, None).await;
+    let app = router(state);
+
+    for n in [600, 650] {
+        let body = json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{ "role": "user", "content": words(n) }]
+        });
+        let resp = app.clone().oneshot(post_json(&body)).await.expect("resp");
+        assert_eq!(resp.status(), 200, "request {n}");
+        let _ = to_bytes(resp.into_body(), usize::MAX).await;
+    }
+    assert_eq!(mock.state.saves().await.len(), 2, "th=0 must save");
+}
+
 /// An `AppState` with the built-in payload log enabled (loaded through
 /// the same plugin-spec path the `lpcache` binary uses, via
 /// `REQUEST_PAYLOAD_DIR`).
@@ -4641,6 +5222,7 @@ async fn make_state_payload_log() -> (AppState, MockLlama, tempfile::TempDir, st
         request_log: None,
         payload_log: Some(payload_log),
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td, dir)
 }
@@ -4821,6 +5403,7 @@ async fn make_state_multi_model() -> (
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock0, mock1, td, kv0, kv1)
 }
@@ -4889,7 +5472,10 @@ async fn multi_model_unknown_model_is_404() {
     let v = read_body(resp).await;
     let msg = v["error"].as_str().expect("error string");
     assert!(msg.contains("model not found: m9"), "{msg}");
-    assert!(msg.contains("m1") && msg.contains("m2"), "lists the available models: {msg}");
+    assert!(
+        msg.contains("m1") && msg.contains("m2"),
+        "lists the available models: {msg}"
+    );
     // the request never reached a backend
     assert!(mock0.state.chat_bodies().await.is_empty());
     assert!(mock1.state.chat_bodies().await.is_empty());
@@ -4935,7 +5521,12 @@ async fn multi_model_cache_isolated_per_model() {
         kv0.path().join(format!("m1_{key1}")).exists(),
         "m1 KV file on backend 0's save dir"
     );
-    assert!(td.path().join(format!("{key1}.meta.json")).exists());
+    assert!(
+        td.path()
+            .join(lpcache::hashing::meta_basename("m1", &key1))
+            .exists(),
+        "m1 meta file under its model-prefixed name"
+    );
 
     // 2) the SAME prompt as m2: different key (the model is in the hash),
     // no restore of m1's cache, its own prefixed file on backend 1
@@ -4957,8 +5548,14 @@ async fn multi_model_cache_isolated_per_model() {
         mock1.state.restores().await.is_empty(),
         "m2 never restores m1's cache"
     );
-    assert_eq!(mock0.state.saves().await, vec![(0usize, format!("m1_{key1}"))]);
-    assert_eq!(mock1.state.saves().await, vec![(0usize, format!("m2_{key2}"))]);
+    assert_eq!(
+        mock0.state.saves().await,
+        vec![(0usize, format!("m1_{key1}"))]
+    );
+    assert_eq!(
+        mock1.state.saves().await,
+        vec![(0usize, format!("m2_{key2}"))]
+    );
 
     // 3) rotate backend 0's slot off key1 (a near-identical m1 prompt: the
     // candidate key1 restore is a warm self-skip, then the new key is saved)
@@ -4998,8 +5595,12 @@ async fn multi_model_cache_isolated_per_model() {
     );
     // all three m1 entries plus the m2 one are in META_DIR, each under its
     // own model-prefixed KV file
-    for k in [key1.clone(), key2.clone(), key_rot.clone()] {
-        assert!(td.path().join(format!("{k}.meta.json")).exists());
+    for (m, k) in [("m1", &key1), ("m2", &key2), ("m1", &key_rot)] {
+        assert!(
+            td.path()
+                .join(lpcache::hashing::meta_basename(m, k))
+                .exists()
+        );
     }
 }
 
@@ -5073,6 +5674,7 @@ async fn make_two_backend_state() -> (
         request_log: None,
         payload_log: None,
         dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock0, mock1, sm_keep, td)
 }
@@ -5106,11 +5708,11 @@ async fn backend_drain_resume_keeps_in_flight_and_reroutes() {
     let fb = post_json(&body("marker-b"));
     let app_b = app.clone();
     let fut = tokio::spawn(async move {
-        let r = app_b
-            .oneshot(fb)
-            .await
-            .expect("resp");
-        (r.status().as_u16(), to_bytes(r.into_body(), usize::MAX).await.unwrap())
+        let r = app_b.oneshot(fb).await.expect("resp");
+        (
+            r.status().as_u16(),
+            to_bytes(r.into_body(), usize::MAX).await.unwrap(),
+        )
     });
     // wait until the request has actually reached backend 1
     for _ in 0..400 {
@@ -5152,15 +5754,8 @@ async fn backend_drain_resume_keeps_in_flight_and_reroutes() {
         let _ = to_bytes(r.into_body(), usize::MAX).await;
     }
     let b1 = mock1.state.chat_bodies().await;
-    assert_eq!(
-        b1.len(),
-        1,
-        "no new request may reach the drained backend"
-    );
-    assert_eq!(
-        b1[0]["messages"][0]["content"].as_str(),
-        Some("marker-b")
-    );
+    assert_eq!(b1.len(), 1, "no new request may reach the drained backend");
+    assert_eq!(b1[0]["messages"][0]["content"].as_str(), Some("marker-b"));
 
     // resume: the mock is healthy, so the inline probe re-joins it at once
     let r = app
@@ -5183,15 +5778,8 @@ async fn backend_drain_resume_keeps_in_flight_and_reroutes() {
     assert_eq!(r.status(), 200);
     let _ = to_bytes(r.into_body(), usize::MAX).await;
     let b1 = mock1.state.chat_bodies().await;
-    assert_eq!(
-        b1.len(),
-        2,
-        "the resumed backend receives traffic again"
-    );
-    assert_eq!(
-        b1[1]["messages"][0]["content"].as_str(),
-        Some("marker-e")
-    );
+    assert_eq!(b1.len(), 2, "the resumed backend receives traffic again");
+    assert_eq!(b1[1]["messages"][0]["content"].as_str(), Some("marker-e"));
 }
 
 #[tokio::test]
@@ -5292,10 +5880,7 @@ async fn control_endpoints_reject_bad_index_and_resume_is_idempotent() {
     let (state, _mock0, _mock1, _sm, _td) = make_two_backend_state().await;
     let app = router(state);
 
-    for uri in [
-        "/_control/backends/9/drain",
-        "/_control/backends/9/resume",
-    ] {
+    for uri in ["/_control/backends/9/drain", "/_control/backends/9/resume"] {
         let r = app.clone().oneshot(control_post(uri)).await.expect("resp");
         assert_eq!(r.status(), 404, "{uri}");
         let _ = to_bytes(r.into_body(), usize::MAX).await;
@@ -5313,4 +5898,38 @@ async fn control_endpoints_reject_bad_index_and_resume_is_idempotent() {
         serde_json::from_slice(&to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(v["drained"], false);
     assert_eq!(v["rejoined"], true);
+}
+
+#[tokio::test]
+async fn legacy_bare_meta_file_is_migrated_to_prefixed_name_on_next_save() {
+    // A meta file written by a pre-model-prefix build (`{key}.meta.json`)
+    // must be migrated to `{lowercase(model_id)}_{key}.meta.json` by the
+    // next save of that key — the key exists under exactly one name.
+    let (app, _mock, td) = make_app().await;
+    let content = words(600); // > 500 -> "big" -> saves + writes meta
+    let key = expected_key(&content);
+    let bare = format!("{key}.meta.json");
+    let prefixed = meta_name(&key);
+    // a legacy bare meta file for this key
+    std::fs::write(
+        td.path().join(&bare),
+        r#"{"key":"x","model_id":"m","prefix_len":1,"wpb":100,"blocks":[],"timestamp":1.0}"#,
+    )
+    .unwrap();
+    let body = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{ "role": "user", "content": content }]
+    });
+    let resp = app.oneshot(post_json(&body)).await.expect("resp");
+    assert_eq!(resp.status(), 200);
+    let _ = to_bytes(resp.into_body(), usize::MAX).await;
+    assert!(
+        td.path().join(&prefixed).exists(),
+        "meta file must be written under the model-prefixed name ({prefixed})"
+    );
+    assert!(
+        !td.path().join(&bare).exists(),
+        "the legacy bare file must be migrated away"
+    );
 }

@@ -56,11 +56,16 @@
 //!   aggregate values (the bars themselves), and the page draws both
 //!   as full-width line pairs on the resource and token charts;
 //! - **recent requests** — a ring buffer of the last `max_recent`
-//!   finished requests (status, backend index, duration, key, the LCP
-//!   ratio of the best restore candidate — with the candidate key when it
-//!   differs from the request's own key — the total duration of the
-//!   request's KV-cache restore API call when one was made, flags,
-//!   tokens, timings); each
+//!   finished requests (status, backend index, duration, key, the
+//!   save-skip similarity of the best restore candidate — the shared
+//!   prefix's share of the request's own blocks, the metric
+//!   `SKIP_SAVE_SIMILARITY_TH` compares against — with the candidate key
+//!   when it differs from the request's own key — the total duration of
+//!   the request's KV-cache restore API call when one was made, the
+//!   KV-cache API-call badges — whether the `action=restore` call was made and how
+//!   it turned out, and whether the `action=save` call was made, was
+//!   skipped by the skip rules, or was not applicable — flags, tokens,
+//!   timings); each
 //!   backend scope (all backends, each backend
 //!   index, the `cached` scope, the `coalesced` scope and the
 //!   `coalesced_groups` scope) keeps its own ring, so selecting a
@@ -80,13 +85,18 @@
 //! DRAINED badge and no new request is assigned to it until resumed), the
 //! per-backend slot occupancy grid (each backend's slots grouped under
 //! its label), the recent-requests table (with the backend index and slot
-//! of each request and the duration of its KV-cache restore API call when
-//! one was made) and the KV-cache table (each distinct restored request
+//! of each request, the duration of its KV-cache restore / save API calls
+//! when made, and a badge per call for whether it was made, skipped or
+//! not applicable) and the KV-cache table (each distinct restored request
 //! key with its lifetime restore count — and how many of those restores
 //! were warm, i.e. the picked slot already ran the KV, so the restore API
 //! call was skipped — the total duration of the restore API calls for the
 //! key, its created time, the last-restore time, and the backend/slot that
-//! served it, sorted by the highest count). A
+//! served it, sorted by the highest count; its pin column holds a per-row
+//! Pin / Unpin button that POSTs the key's full 64-hex form to the proxy's
+//! own `/_control/meta/pin|unpin` operator endpoints — a pinned entry is
+//! excluded from every cleanup path and the pin survives proxy restarts —
+//! with a star marker on pinned rows). A
 //! time-filter dropdown, grouped into presets (30 seconds, 1 minute, 5
 //! minutes, 15 minutes) and other (custom time, or all time), and a
 //! backend-filter dropdown (default: all backends — no filtering; an
@@ -161,7 +171,7 @@ pub const MAX_KV_KEYS: usize = 512;
 /// most recently restored or saved (unix seconds). A key enters the tally
 /// on its first successful restore *or* its first completed KV save (a
 /// save-only key has a restore count of 0).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct KvEntry {
     /// Lifetime count of successful KV restores for this key.
     pub count: u64,
@@ -186,6 +196,11 @@ pub struct KvEntry {
     pub backend: Option<usize>,
     /// The slot that served the most recent restore or save.
     pub slot: Option<usize>,
+    /// The key's full 64-hex sha256 form (the tally's map key is the
+    /// 16-char log form) — the KV Cache tab's pin control POSTs it to the
+    /// proxy's `/_control/meta/pin|unpin` operator endpoints (`None` when
+    /// no record carried it: the row then shows no pin button).
+    pub key_full: Option<String>,
 }
 
 fn default_path() -> String {
@@ -647,9 +662,23 @@ pub struct RecentRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore_candidate: Option<String>,
     /// `lpcache-lcp-ratio` for this request (0..=1, present exactly when
-    /// `restore_candidate` is).
+    /// `restore_candidate` is) — the *selection* ratio
+    /// (`lcp / min(len(request blocks), len(candidate blocks))`); `1.0`
+    /// for any prefix extension. The table's `restore` column shows
+    /// `save_sim` instead (the rule's metric) — this stays in the payload
+    /// for reference.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lcp_ratio: Option<f64>,
+    /// `lpcache-save-sim` for this request: the save-skip-rule similarity
+    /// (0..=1) of the best restore candidate — the shared block prefix's
+    /// share of the REQUEST's own blocks (`lcp / len(request blocks)`),
+    /// the metric `SKIP_SAVE_SIMILARITY_TH` compares against (the
+    /// `save` / `save-skip` badge is the decision made from it; present
+    /// exactly when `restore_candidate` is). `1.0` only when the
+    /// candidate covers the whole request; a prefix *extension* scores
+    /// below `1.0` (unlike `lcp_ratio`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_sim: Option<f64>,
     /// `lpcache-restore-ms` for this request: the total duration in ms of
     /// the backend's `action=restore` API call (present only when that
     /// call was actually made — absent for `skipped` restores and when no
@@ -663,6 +692,15 @@ pub struct RecentRow {
     /// was attempted or every save attempt errored).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_ms: Option<f64>,
+    /// `lpcache-is-big` for this request (`true` = cache-eligible, more
+    /// than `BIG_THRESHOLD_WORDS` words). The page derives the `save-skip`
+    /// badge from this: a big request whose restore succeeded (cold `ok`
+    /// or warm `skipped`) but whose row carries no `save_ms` was never
+    /// saved to the KV cache — its save was suppressed by the skip rules
+    /// (self-restore / similarity threshold) or every save attempt
+    /// errored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_big: Option<bool>,
     /// The prefilter served the request from its result cache.
     pub cache_hit: bool,
     /// The request joined a coalesced group as a follower.
@@ -1148,6 +1186,7 @@ impl Inner {
         {
             self.touch_kv(
                 key.to_string(),
+                record.key_full.clone(),
                 now,
                 record.backend,
                 record.slot,
@@ -1201,8 +1240,10 @@ impl Inner {
                 restore_call: record.restore_call.map(|s| s.to_string()),
                 restore_candidate: record.restore_candidate.clone(),
                 lcp_ratio: record.lcp_ratio,
+                save_sim: record.save_sim,
                 restore_ms: record.restore_ms,
                 save_ms: record.save_ms,
+                is_big: record.is_big,
                 cache_hit: record.cache_hit == Some(true),
                 coalesced: record.coalesced == Some("follower"),
                 reason: record.reason.clone(),
@@ -1249,11 +1290,15 @@ impl Inner {
     /// "created" time is kept); a new key records `now` as its creation
     /// time (a save-only key starts with a restore count of 0) and, when
     /// the cap is reached, first evicts the lowest-count key (so the
-    /// most-restored keys survive).
+    /// most-restored keys survive). `key_full` is the key's full 64-hex
+    /// form (the map key is the 16-char log form) and is remembered on the
+    /// entry for the KV Cache tab's pin control (a later event upgrades an
+    /// entry that first appeared without one).
     #[allow(clippy::too_many_arguments)]
     fn touch_kv(
         &mut self,
         key: String,
+        key_full: Option<String>,
         now: u64,
         backend: Option<usize>,
         slot: Option<usize>,
@@ -1278,6 +1323,11 @@ impl Inner {
                 e.slot = slot;
                 e.restore_ms_total += restore_ms;
                 e.save_ms_total += save_ms;
+                // A later event upgrades an entry that first appeared
+                // without the full key form.
+                if e.key_full.is_none() {
+                    e.key_full = key_full;
+                }
             }
             None => {
                 if self.restore_counts.len() >= MAX_KV_KEYS
@@ -1300,6 +1350,7 @@ impl Inner {
                         last_ts: now,
                         backend,
                         slot,
+                        key_full,
                     },
                 );
             }
@@ -1596,11 +1647,40 @@ impl DashboardPlugin {
         // cache is a live state like the meta files.
         let mut kv: Vec<(&String, &KvEntry)> = inner.restore_counts.iter().collect();
         kv.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(b.0)));
+        // The proxy's per-slot "live KV key" tags (see `ProxyStatus::live_kv`
+        // and the `lpcache` crate's `meta_store`): which backend/slot each
+        // key is *currently believed* to be running on — merged into the
+        // per-key rows below as `live_backend` / `live_slot`. The tags
+        // carry the full (64-hex) key while this tally's key is the request
+        // log's 16-char form, so the match is by prefix; the tag list is
+        // oldest-first, so the first hit from the end is the newest tag.
         let kv_json: Vec<Value> = kv
             .iter()
             .map(|(k, e)| {
+                let (live_backend, live_slot) = proxy
+                    .live_kv
+                    .iter()
+                    .rev()
+                    .find(|l| l.key.starts_with(k.as_str()))
+                    .map(|l| (Some(l.backend), Some(l.slot)))
+                    .unwrap_or((None, None));
+                // Operator pin state (the `pinned` flag in the key's meta
+                // file — the entry is excluded from every cleanup path):
+                // same 16-char prefix match as the live-slot merge.
+                let pinned = proxy.pinned_keys.iter().any(|p| p.starts_with(k.as_str()));
+                // Pin precheck: does the key's meta file still exist (the
+                // proxy's mirror of META_DIR, exact full-key match)? A row
+                // whose entry was already cleaned up (META_MAX LRU / chain
+                // depth) renders a DISABLED pin button instead of POSTing
+                // a pin that would 404 — the row stays pinnable again if
+                // the key is cached later.
+                let meta_exists = e
+                    .key_full
+                    .as_deref()
+                    .is_some_and(|kf| proxy.meta_keys.iter().any(|m| m == kf));
                 json!({
                     "key": k,
+                    "key_full": e.key_full,
                     "count": e.count,
                     "warm": e.warm,
                     "restore_ms": e.restore_ms_total,
@@ -1609,6 +1689,10 @@ impl DashboardPlugin {
                     "last_ts": e.last_ts,
                     "backend": e.backend,
                     "slot": e.slot,
+                    "live_backend": live_backend,
+                    "live_slot": live_slot,
+                    "pinned": pinned,
+                    "meta_exists": meta_exists,
                 })
             })
             .collect();
@@ -1726,6 +1810,15 @@ tr:last-child td { border-bottom:none; }
 .bebtn.drain:hover { background:rgba(210,153,34,.15); border-color:var(--warn); }
 .bebtn.resume { color:var(--accent); }
 .bebtn.resume:hover { background:rgba(88,166,255,.15); border-color:var(--accent); }
+/* KV Cache tab: the per-row Pin / Unpin control button (POSTs the key's
+   full 64-hex form to the proxy's own /_control operator endpoint; see
+   `kvPin`). */
+.pinbtn { font:inherit; font-size:11px; font-weight:600; padding:2px 10px; border-radius:10px; cursor:pointer; border:1px solid var(--border); background:transparent; color:var(--accent); }
+.pinbtn:hover { background:rgba(88,166,255,.15); border-color:var(--accent); }
+.pinbtn.unpin { color:var(--warn); }
+.pinbtn.unpin:hover { background:rgba(210,153,34,.15); border-color:var(--warn); }
+.pinbtn:disabled { opacity:.45; cursor:not-allowed; }
+.pinbtn:disabled:hover { background:transparent; border-color:var(--border); }
 .slotgroups { display:flex; flex-direction:column; gap:10px; }
 .slotgroup { display:flex; align-items:center; gap:10px; }
 .slotlabel { flex:none; max-width:340px; font-size:11px; color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -1924,6 +2017,30 @@ function statsUrl(){
 async function beAction(i, act){
   const r = await fetch("/_control/backends/"+i+"/"+act, {method:"POST", cache:"no-store"});
   if(r.ok) poll();
+}
+// KV cache pin control: POST the row's full 64-hex key to the proxy's
+// own operator endpoint (`/_control/meta/pin|unpin` — the flag is
+// persisted in the key's meta file, survives proxy restarts, and excludes
+// the entry from every cleanup path); on success re-poll immediately so
+// the marker flips without waiting for the next tick. The normal path is
+// prechecked at render time (a row whose meta file was cleaned up shows a
+// DISABLED button, so this only runs while the entry exists); the error
+// handling below covers the race where cleanup lands between the poll and
+// the click (the server's message is surfaced in the alert) and any
+// network failure (no unhandled promise rejection).
+async function kvPin(key, pin){
+  const verb = pin ? "pin" : "unpin";
+  try {
+    const r = await fetch(pin ? "/_control/meta/pin" : "/_control/meta/unpin", {method:"POST", cache:"no-store", headers:{"Content-Type":"application/json"}, body:JSON.stringify({key:key})});
+    if(!r.ok){
+      let msg = verb + " failed: HTTP " + r.status;
+      try { const j = await r.json(); if(j && j.error) msg += " \u2014 " + j.error; } catch(e){}
+      alert(msg); return;
+    }
+    poll();
+  } catch(e){
+    alert(verb + " failed: " + e);
+  }
 }
 function fmtN(v){ return v==null ? "\u2013" : Math.round(v).toLocaleString(); }
 function fmtDur(v){ if(v==null) return "\u2013"; if(v<1) return Math.round(v*1000)+" ms"; if(v<120) return v.toFixed(1)+" s"; if(v<7200) return Math.floor(v/60)+" m "+Math.round(v%60)+" s"; return Math.floor(v/3600)+" h "+Math.floor((v%3600)/60)+" m"; }
@@ -2416,6 +2533,17 @@ function render(d){
       else if(r.restore_call==="skipped") flags.push('<span class="badge b-dim">warm</span>');
       else if(r.restore_call==="rejected") flags.push('<span class="badge b-err">restore-rej</span>');
       else if(r.restore_call==="failed") flags.push('<span class="badge b-err">restore-fail</span>');
+      // the KV save API call indicator: `save` when the backend's
+      // action=save call was made for this request (its duration is in
+      // the save ms cell); `save-skip` when a big request whose restore
+      // succeeded (cold or warm) carries no save — the save was
+      // suppressed by the skip rules (self-restore / similarity
+      // threshold) or every save attempt errored (the note column then
+      // says save_failed); no badge when the save was not applicable
+      // (small request, kv_cache disabled, prefilter hit, coalesced
+      // follower).
+      if(r.save_ms!=null) flags.push('<span class="badge b-ok" title="the backend action=save API call was made for this request">save</span>');
+      else if(r.is_big===true && (r.restore_call==="ok"||r.restore_call==="skipped")) flags.push('<span class="badge b-dim" title="no action=save call: the save was skipped (self-restore or similarity threshold) or every save attempt errored">save-skip</span>');
       if(r.coalesced) flags.push('<span class="badge b-dim">follower</span>');
       if(r.stream) flags.push('<span class="badge b-dim">stream</span>');
       const when = new Date(r.ts*1000).toLocaleString();
@@ -2423,15 +2551,19 @@ function render(d){
       const cpu = r.cpu_ms!=null ? r.cpu_ms.toFixed(1)+" ms" : "\u2013";
       const diow = (r.disk_read_bytes!=null || r.disk_write_bytes!=null) ? fmtMB(r.disk_read_bytes||0)+" / "+fmtMB(r.disk_write_bytes||0) : "\u2013";
       const ram = r.ram_bytes!=null ? fmtMB(r.ram_bytes) : "\u2013";
-      // restore cell: the LCP ratio of the best restore candidate, plus
-      // the candidate key when it differs from the request key (a
-      // closest-prefix match; an exact-key repeat shows the ratio only).
-      const rst = r.lcp_ratio!=null ? r.lcp_ratio.toFixed(3)+((r.restore_candidate && r.restore_candidate!==r.key)?" \u2192 "+esc(r.restore_candidate):"") : "\u2013";
+      // restore cell: the save-skip similarity of the best restore
+      // candidate (the shared prefix's share of the request's own blocks
+      // — the metric SKIP_SAVE_SIMILARITY_TH compares against, the one
+      // the save / save-skip badge is decided from), plus the candidate
+      // key when it differs from the request key (a closest-prefix match;
+      // an exact-key repeat shows the similarity only).
+      const rst = r.save_sim!=null ? r.save_sim.toFixed(3)+((r.restore_candidate && r.restore_candidate!==r.key)?" \u2192 "+esc(r.restore_candidate):"") : "\u2013";
       // restore API call duration (ms) — \u2013 when no backend
       // action=restore call was made (skipped / no restore).
       const rsm = fmtMs(r.restore_ms);
-      // KV cache save API call duration (ms) — \u2013 when no save
-      // was attempted (small request / kv_cache disabled / no save).
+      // KV cache save API call duration (ms) — \u2013 when no action=save
+      // call was made (small request / kv_cache disabled / save skipped —
+      // see the save / save-skip flags badge).
       const svms = fmtMs(r.save_ms);
       rt += "<tr><td>"+when+"</td><td>"+statusBadge(r.status)+"</td><td>"+(r.backend==null&&r.slot==null?"\u2013":(r.backend==null?"\u2013":r.backend)+" / "+(r.slot==null?"\u2013":r.slot))+"</td><td>"+fmtDur(r.duration_secs)+"</td><td>"+esc(r.model)+"</td><td>"+(r.key?esc(r.key):"\u2013")+"</td><td>"+rst+"</td><td>"+rsm+"</td><td>"+svms+"</td><td>"+flags.join(" ")+"</td><td>"+toks+"</td><td>"+(r.ttft_ms!=null?Math.round(r.ttft_ms)+" ms":"\u2013")+"</td><td>"+(r.gen_tps!=null?r.gen_tps.toFixed(1):"\u2013")+"</td><td>"+cpu+"</td><td>"+diow+"</td><td>"+ram+"</td><td>"+(r.reason?esc(r.reason):"")+"</td></tr>";
     });
@@ -2452,11 +2584,25 @@ function render(d){
       const totalWarm = kv.reduce((s,r)=> s + (r.warm||0), 0);
       const totalRestoreMs = kv.reduce((s,r)=> s + (r.restore_ms||0), 0);
       const totalSaveMs = kv.reduce((s,r)=> s + (r.save_ms||0), 0);
-      let kt = "<table><tr><th>#</th><th>key</th><th>restored</th><th>warm</th><th>restore total (ms)</th><th>save total (ms)</th><th>created</th><th>last active</th><th>backend</th><th>slot</th></tr>";
+      let kt = "<table><tr><th>#</th><th>key</th><th>pin</th><th>restored</th><th>warm</th><th>restore total (ms)</th><th>save total (ms)</th><th>created</th><th>last active</th><th>backend</th><th>slot</th><th>live</th></tr>";
       kv.forEach((r,i)=>{
         const created = r.created_ts!=null ? new Date(r.created_ts*1000).toLocaleString() : "\u2013";
         const last = r.last_ts!=null ? new Date(r.last_ts*1000).toLocaleString() : "\u2013";
-        kt += "<tr><td class=\"num\">"+(i+1)+"</td><td class=\"key\">"+esc(r.key)+"</td><td class=\"num\">"+fmtN(r.count)+"</td><td class=\"num\">"+fmtN(r.warm||0)+"</td><td class=\"num\">"+fmtMs(r.restore_ms)+"</td><td class=\"num\">"+fmtMs(r.save_ms)+"</td><td>"+created+"</td><td>"+last+"</td><td class=\"num\">"+(r.backend==null?"\u2013":r.backend)+"</td><td class=\"num\">"+(r.slot==null?"\u2013":r.slot)+"</td></tr>";
+        // pin column: an active Pin / Unpin button when the row carries
+        // the key's full form AND its meta file still exists (the
+        // `meta_exists` precheck — from the proxy's mirror of META_DIR;
+        // it POSTs the full key to the proxy's own /_control operator
+        // endpoint, see `kvPin`); a DISABLED button when the row carries
+        // the full form but the entry has already been cleaned up
+        // (clicking it would only 404 — the row becomes pinnable again
+        // if the key is cached later); a bare star marker when the row
+        // is pinned but carries no full form (no button to act with).
+        const pb = !r.key_full
+          ? (r.pinned?'\u2B50':'\u2013')
+          : !r.meta_exists
+          ? '<button type="button" class="pinbtn pin" disabled title="Meta file for this key was cleaned up (META_MAX LRU / chain depth) \u2014 nothing left to pin; the row becomes pinnable again if the key is cached again \u00b7 full key: '+r.key_full+'">Pin</button>'
+          : '<button type="button" class="pinbtn '+(r.pinned?"unpin":"pin")+'" title="'+(r.pinned?"Release the pin \u2014 the entry takes part in cleanup again (META_MAX LRU + chain depth) from the next cleanup round":"Pin the entry \u2014 exclude it from every cleanup path (META_MAX LRU + chain depth); the pin is persisted in its meta file and survives proxy restarts")+' \u00b7 full key: '+r.key_full+'" onclick="kvPin(\''+r.key_full+'\','+(r.pinned?0:1)+')">'+(r.pinned?'\u2B50 Unpin':'Pin')+'</button>';
+        kt += "<tr><td class=\"num\">"+(i+1)+"</td><td class=\"key\">"+esc(r.key)+"</td><td class=\"num\">"+pb+"</td><td class=\"num\">"+fmtN(r.count)+"</td><td class=\"num\">"+fmtN(r.warm||0)+"</td><td class=\"num\">"+fmtMs(r.restore_ms)+"</td><td class=\"num\">"+fmtMs(r.save_ms)+"</td><td>"+created+"</td><td>"+last+"</td><td class=\"num\">"+(r.backend==null?"\u2013":r.backend)+"</td><td class=\"num\">"+(r.slot==null?"\u2013":r.slot)+"</td><td class=\"num\">"+(r.live_backend==null?"\u2013":r.live_backend+" / "+r.live_slot)+"</td></tr>";
       });
       kt += "</table>";
       ksum.innerHTML = "<div class=\"kvsum\">"+kv.length+" distinct key(s)\u00b7 restored "+fmtN(totalRestores)+" (warm "+fmtN(totalWarm)+")\u00b7 restore API total "+fmtMs(totalRestoreMs)+"\u00b7 save API total "+fmtMs(totalSaveMs)+" \u2192 all time</div>"+kt;
@@ -2614,6 +2760,7 @@ mod tests {
             slot_routing_policy: "key_affinity".into(),
             big_threshold_words: 500,
             words_per_block: 100,
+            skip_save_similarity_th: 0.8,
             meta_max: 10,
             meta_files: 3,
             in_flight: 1,
@@ -2643,6 +2790,15 @@ mod tests {
                     last_used_secs: None,
                 },
             ],
+            live_kv: vec![crate::api::LiveKv {
+                key: "ab12cd34ef56ab78".into(),
+                backend: 0,
+                slot: 1,
+            }],
+            pinned_keys: vec!["ab12cd34ef56ab78".into()],
+            // The meta mirror carries the test key in full (so the KV
+            // Cache tab row passes the pin precheck: `meta_exists` true).
+            meta_keys: vec!["ab12cd34ef56ab789a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d".into()],
         }
     }
 
@@ -3172,10 +3328,19 @@ mod tests {
         // closest-prefix match covering 85.7% of the prompt)
         r2.restore_candidate = Some("cd34ef56ab78ab12".to_string());
         r2.lcp_ratio = Some(0.857);
+        // the save-skip-rule similarity of that candidate (75% of r2's own
+        // blocks — the metric SKIP_SAVE_SIMILARITY_TH compares against)
+        r2.save_sim = Some(0.75);
+        // r2's record carries the key's full 64-hex form (r1's did not):
+        // the tally entry created by r1 is upgraded with it.
+        r2.key_full = Some("ab12cd34ef56ab789a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d".into());
         d.record_at(109.0, &r2).unwrap();
         let mut r3 = record(400);
         r3.ram_bytes = Some(120_000_000);
         r3.peak_ram_bytes = Some(420_000_000);
+        // r3 is a small request (the page derives the save-skip badge
+        // from is_big + save_ms, so Some(false) must reach the row).
+        r3.is_big = Some(false);
         d.record_at(125.0, &r3).unwrap();
         // `since=0` = the whole retained history (the "all time" filter).
         let v = d.stats(&proxy(), Some(0), BackendScope::All);
@@ -3202,6 +3367,32 @@ mod tests {
         assert_eq!(kv0[0]["last_ts"], 125);
         assert!(kv0[0]["backend"].is_null());
         assert!(kv0[0]["slot"].is_null());
+        // the live-slot tag (from ProxyStatus::live_kv) is merged in:
+        // the key is currently believed to run on backend 0, slot 1
+        assert_eq!(kv0[0]["live_backend"], 0);
+        assert_eq!(kv0[0]["live_slot"], 1);
+        // the operator pin (from ProxyStatus::pinned_keys) is merged in:
+        // the test proxy pins this key (16-char prefix match)
+        assert_eq!(kv0[0]["pinned"], true);
+        // the row carries the key's full 64-hex form (the 16-char `key`
+        // is its prefix) — the pin control POSTs it to
+        // /_control/meta/pin|unpin; r1 created the entry without it and
+        // r2's record upgraded it.
+        assert_eq!(
+            kv0[0]["key_full"],
+            "ab12cd34ef56ab789a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d"
+        );
+        assert!(
+            kv0[0]["key_full"]
+                .as_str()
+                .unwrap()
+                .starts_with(kv0[0]["key"].as_str().unwrap())
+        );
+        // the pin precheck (from ProxyStatus::meta_keys — the proxy's
+        // mirror of META_DIR): the test proxy's mirror carries the key
+        // in full, so the row's meta file still exists and the pin
+        // button renders active (exact full-key match).
+        assert_eq!(kv0[0]["meta_exists"], true);
         assert_eq!(v["counters"]["tokens"]["completion"], 150);
         assert_eq!(v["counters"]["avg_ttft_ms"], 120.0);
         // process resource metrics (the per-request deltas)
@@ -3254,12 +3445,21 @@ mod tests {
         // took 45.6 ms; r3's row has no field — no save completed)
         assert_eq!(v["recent"][0]["save_ms"], 45.6);
         assert!(v["recent"][1].get("save_ms").is_none());
+        // the recent ring carries the is_big flag (r2 is big — its row
+        // gets the save badge; r3 was forced small to prove Some(false)
+        // serializes as false rather than being omitted)
+        assert_eq!(v["recent"][0]["is_big"], true);
+        assert_eq!(v["recent"][1]["is_big"], false);
         // the recent ring carries the restore candidate + LCP ratio (r2
         // restored a closest prefix under another key; r3 had none)
         assert_eq!(v["recent"][0]["restore_candidate"], "cd34ef56ab78ab12");
         assert!((v["recent"][0]["lcp_ratio"].as_f64().unwrap() - 0.857).abs() < 1e-9);
+        // ... and the save-skip-rule similarity (r2's candidate covered
+        // 75% of its own blocks; r3's row has no field — no candidate)
+        assert!((v["recent"][0]["save_sim"].as_f64().unwrap() - 0.75).abs() < 1e-9);
         assert!(v["recent"][1]["restore_candidate"].is_null());
         assert!(v["recent"][1]["lcp_ratio"].is_null());
+        assert!(v["recent"][1].get("save_sim").is_none());
         assert_eq!(v["series"]["buckets"].as_array().unwrap().len(), 2);
         assert_eq!(v["series"]["buckets"][0]["t"], 100);
         assert_eq!(v["series"]["buckets"][0]["reqs"], 2);
@@ -3343,6 +3543,11 @@ mod tests {
         // never completed a save)
         assert_eq!(kv[3]["save_ms"], 7.5);
         assert_eq!(kv[0]["save_ms"], 0.0);
+        // no record carried a full key form, so the rows carry none (the
+        // page shows no pin button for them)
+        for row in &kv {
+            assert!(row["key_full"].is_null());
+        }
         // The tally is lifetime (present regardless of `since`).
         assert_eq!(
             d.stats(&proxy(), None, BackendScope::All)["kv_cache"]
@@ -3358,6 +3563,7 @@ mod tests {
         for i in 0..MAX_KV_KEYS {
             e.touch_kv(
                 format!("key-{i}"),
+                None,
                 0,
                 None,
                 None,
@@ -3370,6 +3576,7 @@ mod tests {
         assert_eq!(e.restore_counts.len(), MAX_KV_KEYS);
         e.touch_kv(
             "key-0".to_string(),
+            None,
             5,
             Some(1),
             Some(2),
@@ -3398,6 +3605,7 @@ mod tests {
         assert_eq!(e.restore_counts.get("key-0").unwrap().created_ts, 0);
         e.touch_kv(
             "key-new".to_string(),
+            Some("key-new-full-0123456789abcdef".into()),
             9,
             Some(0),
             Some(4),
@@ -3412,11 +3620,20 @@ mod tests {
         assert_eq!(e.restore_counts.get("key-0").unwrap().count, 2);
         // a brand-new key records its creation time as the current `now`
         assert_eq!(e.restore_counts.get("key-new").unwrap().created_ts, 9);
+        // the new key's full form is remembered on the entry (the pin
+        // control POSTs it); the key-0 bump carried no full form and the
+        // entry keeps its (absent) one
+        assert_eq!(
+            e.restore_counts.get("key-new").unwrap().key_full.as_deref(),
+            Some("key-new-full-0123456789abcdef")
+        );
+        assert!(e.restore_counts.get("key-0").unwrap().key_full.is_none());
         // a key that only saved (never restored) enters the tally with a
         // restore count of 0 and its save total — and, at the cap, is
         // evicted first (the lowest count)
         e.touch_kv(
             "key-save-only".to_string(),
+            None,
             11,
             Some(2),
             Some(0),
@@ -3434,6 +3651,7 @@ mod tests {
         assert_eq!(e.restore_counts.len(), MAX_KV_KEYS);
         e.touch_kv(
             "key-new2".to_string(),
+            None,
             12,
             None,
             None,
@@ -3445,6 +3663,45 @@ mod tests {
         assert!(e.restore_counts.get("key-save-only").is_none());
         assert_eq!(e.restore_counts.get("key-new2").unwrap().count, 1);
         assert_eq!(e.restore_counts.len(), MAX_KV_KEYS);
+    }
+
+    #[test]
+    fn kv_cache_rows_precheck_pinability_against_the_meta_mirror() {
+        // The KV Cache tab's pin control is prechecked at render time:
+        // each row's `meta_exists` is true only when the proxy's META_DIR
+        // mirror (ProxyStatus::meta_keys) still carries the key's full
+        // form. A row whose entry was already cleaned up (META_MAX LRU /
+        // chain depth) renders a DISABLED button, so a click can never
+        // hit the 404 pin (the button fires no handler at all).
+        let d = DashboardPlugin::new(params(json!({ "max_recent": 0 }))).unwrap();
+        // kA and kB carry a full 64-hex form; kC never saw one.
+        let full_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let full_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        for (k, kf) in [("kA", Some(full_a)), ("kB", Some(full_b)), ("kC", None)] {
+            let mut r = record(200);
+            r.key = Some(k.to_string());
+            r.key_full = kf.map(|s| s.to_string());
+            d.record_now(&r).unwrap();
+        }
+        // The mirror keeps only kA's entry: kB's meta file was cleaned
+        // up, and kC has no full form to check at all.
+        let mut p = proxy();
+        p.meta_keys = vec![full_a.to_string()];
+        let v = d.stats(&p, Some(0), BackendScope::All);
+        let kv = v["kv_cache"].as_array().unwrap().to_vec();
+        assert_eq!(kv.len(), 3);
+        let row = |k: &str| kv.iter().find(|r| r["key"] == k).unwrap();
+        assert_eq!(row("kA")["meta_exists"], true); // pinnable
+        assert_eq!(row("kB")["meta_exists"], false); // already cleaned up
+        assert_eq!(row("kC")["meta_exists"], false); // no full form
+        // The page gates the button on the flag (a disabled button fires
+        // no handler) and styles the disabled state.
+        let page = d.html();
+        assert!(
+            page.contains("meta_exists"),
+            "precheck flag in the row render"
+        );
+        assert!(page.contains(".pinbtn:disabled"), "disabled pin style");
     }
 
     #[test]
@@ -3536,6 +3793,7 @@ mod tests {
         r1.restore_call = Some("ok");
         r1.restore_candidate = Some("ab12cd34ef56ab78".into());
         r1.lcp_ratio = Some(1.0);
+        r1.save_sim = Some(0.8);
         d.record_at(100.0, &r1).unwrap();
         let mut r2 = record(200);
         r2.backend = Some(1);
@@ -3563,6 +3821,7 @@ mod tests {
         assert_eq!(v["recent"][0]["restore_call"], "ok");
         assert_eq!(v["recent"][0]["restore_candidate"], "ab12cd34ef56ab78");
         assert_eq!(v["recent"][0]["lcp_ratio"], 1.0);
+        assert_eq!(v["recent"][0]["save_sim"], 0.8);
 
         // Backend 0: its records only — counters, series and recent.
         let v = d.stats(&proxy(), Some(0), BackendScope::Backend(0));
@@ -3591,6 +3850,7 @@ mod tests {
         assert_eq!(recent[0]["restore_call"], "ok");
         assert_eq!(recent[0]["restore_candidate"], "ab12cd34ef56ab78");
         assert_eq!(recent[0]["lcp_ratio"], 1.0);
+        assert_eq!(recent[0]["save_sim"], 0.8);
 
         // Backend 1: its single record.
         let v = d.stats(&proxy(), Some(0), BackendScope::Backend(1));
@@ -3886,6 +4146,20 @@ mod tests {
         assert!(page.contains("badge b-warn\">DRAINED"));
         assert!(page.contains("beAction("));
         assert!(page.contains("/_control/backends/"));
+        // the KV Cache tab's per-row pin control: the Pin / Unpin button
+        // that POSTs the row's full key to the proxy's own /_control
+        // operator endpoints
+        assert!(page.contains("kvPin("));
+        assert!(page.contains("/_control/meta/pin"));
+        assert!(page.contains("/_control/meta/unpin"));
+        assert!(page.contains(".pinbtn"));
+        // the pin precheck: a row whose meta file was cleaned up renders
+        // a DISABLED button (the `meta_exists` flag — the disabled state
+        // is styled and fires no handler), and a failed pin surfaces the
+        // server's message in an alert instead of throwing
+        assert!(page.contains("meta_exists"), "pin precheck flag");
+        assert!(page.contains(".pinbtn:disabled"), "disabled pin style");
+        assert!(page.contains(" failed: HTTP "), "pin error alert");
         // inline favicon (prevents the browser's automatic /favicon.ico
         // request from surfacing as a 404 in the stats and request log)
         assert!(page.contains("<link rel=\"icon\" href=\"data:image/svg+xml"));

@@ -156,13 +156,7 @@ pub trait ResultStore: Send + Sync {
     /// it for the entry filename following the KV cache file naming
     /// convention (`{lowercase(model_id)}_{key}`). Failures are logged by
     /// the proxy; they never affect the in-flight response.
-    fn store(
-        &self,
-        model_id: &str,
-        key: &str,
-        status: u16,
-        body: &Value,
-    ) -> Result<(), String>;
+    fn store(&self, model_id: &str, key: &str, status: u16, body: &Value) -> Result<(), String>;
 
     /// Whether this store should also accept results produced by *streaming*
     /// backend calls. When `true`, the proxy aggregates a completed SSE
@@ -350,6 +344,12 @@ pub struct RequestLogRecord {
     pub stream: Option<bool>,
     /// `lpcache-key`: the request's KV cache key (first 16 hex chars).
     pub key: Option<String>,
+    /// `lpcache-key-full`: the request's KV cache key in full (the 64-hex
+    /// sha256 — the full form of `lpcache-key`, which is its first 16 hex
+    /// chars; present whenever `lpcache-key` is present). The dashboard's
+    /// KV Cache tab carries it on each row so its pin control can POST the
+    /// key to the proxy's `/_control/meta/pin|unpin` operator endpoints.
+    pub key_full: Option<String>,
     /// `lpcache-n-words`: word count of the concatenated message contents.
     pub n_words: Option<usize>,
     /// `lpcache-is-big`: `true` when the request is cache-eligible
@@ -391,9 +391,19 @@ pub struct RequestLogRecord {
     /// threshold, a small request, or no KV-enabled backend.
     pub restore_candidate: Option<String>,
     /// `lpcache-lcp-ratio`: the longest-common-prefix ratio (0..=1) of that
-    /// candidate against the request's block hashes (present exactly when
+    /// candidate against the request's block hashes — the selection ratio
+    /// (`lcp / min(len(request blocks), len(candidate blocks))`); it is
+    /// `1.0` for any prefix extension (present exactly when
     /// `restore_candidate` is).
     pub lcp_ratio: Option<f64>,
+    /// `lpcache-save-sim`: the save-skip-rule similarity (0..=1) of the
+    /// best restore candidate against the request — the shared block
+    /// prefix's share of the REQUEST's own blocks (`lcp / len(request
+    /// blocks)`), the metric `SKIP_SAVE_SIMILARITY_TH` compares against
+    /// (present exactly when `restore_candidate` is). Unlike `lcp_ratio`,
+    /// it is `1.0` only when the candidate covers the whole request —
+    /// a prefix *extension* scores below `1.0`.
+    pub save_sim: Option<f64>,
     /// `lpcache-cache-hit`: `true` when a prefilter served the request
     /// (e.g. the result cache) without a backend call; `false` when a
     /// prefilter ran and let the request through (missing = no prefilter).
@@ -585,6 +595,28 @@ pub struct BackendStatus {
     pub model_id: Option<String>,
 }
 
+/// One "live KV" tag from the proxy's in-memory meta mirror (see the
+/// `lpcache` crate's `meta_store` module): the KV `key` (the full
+/// 64-hex cache key — request-log / dashboard records carry its first
+/// 16 chars, so consumers match by prefix) that backend `backend`'s
+/// `slot` is *currently believed* to be running (a successful restore
+/// or save left it there; the belief is dropped when the slot's state
+/// becomes unknown). The list is ordered oldest tag first; a key
+/// running on several slots has one entry per slot (fold into a
+/// per-key map — last write wins — to keep the most recent). A belief,
+/// not ground truth — a small request that overwrote the slot's KV
+/// without a tracked save leaves the tag stale until the slot's next
+/// tracked restore/save.
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveKv {
+    /// The KV cache key (sha256 hex).
+    pub key: String,
+    /// The backend index of the tagged slot.
+    pub backend: usize,
+    /// The local slot index of the tagged slot.
+    pub slot: usize,
+}
+
 /// Snapshot of the proxy's live state, handed to a [`Dashboard`] plugin on
 /// every stats request. The proxy fills this in (it knows the slot
 /// manager, the coalescing table and the config); the plugin merges it
@@ -608,6 +640,10 @@ pub struct ProxyStatus {
     pub big_threshold_words: usize,
     /// KV cache words per block (`WORDS_PER_BLOCK`).
     pub words_per_block: usize,
+    /// Similarity save-skip threshold (`SKIP_SAVE_SIMILARITY_TH`;
+    /// `0` = disabled) — a restored big request whose block similarity to
+    /// the restore candidate exceeds it skips its post-request KV save.
+    pub skip_save_similarity_th: f64,
     /// LRU bound on meta files (`META_MAX`; `0` = unlimited).
     pub meta_max: usize,
     /// KV meta files currently on disk (`META_DIR`).
@@ -622,6 +658,23 @@ pub struct ProxyStatus {
     pub backends: Vec<BackendStatus>,
     /// One entry per slot across all backends.
     pub slots: Vec<SlotStatus>,
+    /// The per-slot "live KV key" tags (see [`LiveKv`]): which key each
+    /// slot is currently believed to be running (empty when no slot
+    /// holds a tracked KV cache).
+    pub live_kv: Vec<LiveKv>,
+    /// The KV cache keys the operator has pinned (`pinned` flag in their
+    /// meta files — excluded from every cleanup path). Full 64-hex sha256
+    /// keys, sorted; the dashboard shows a pin marker on the matching
+    /// KV Cache tab rows (16-char prefix match, like the `live_kv` merge).
+    pub pinned_keys: Vec<String>,
+    /// Every KV cache key whose meta file currently exists (the
+    /// in-memory mirror of `META_DIR`, full 64-hex sha256 keys, sorted).
+    /// The dashboard's KV Cache tab uses it to precheck pinability per
+    /// row (exact match on the row's `key_full`): a row whose key is
+    /// absent has already been cleaned up (META_MAX LRU / chain depth),
+    /// so the pin button is rendered disabled instead of POSTing a pin
+    /// that would 404.
+    pub meta_keys: Vec<String>,
 }
 
 /// The backend scope of a dashboard stats query (the `?backend` query

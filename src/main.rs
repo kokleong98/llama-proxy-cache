@@ -12,6 +12,7 @@
 use lpcache::app::{AppState, router, startup_meta_cleanup};
 use lpcache::coalesce::SingleFlight;
 use lpcache::config::{Cli, Config};
+use lpcache::meta_store::MetaStore;
 use lpcache::plugins::{
     Dashboard, LlamaBackend, PayloadLogger, PluginSpec, Prefilter, RequestLogger, ResultStore,
     ensure_builtin, global, load_dashboard, load_payload_loggers, load_prefilters,
@@ -75,6 +76,14 @@ async fn main() {
     // orphan KV files too, when STARTUP_CLEANUP_KV is set) so a
     // crash-corrupted cache dir self-heals before the first request.
     startup_meta_cleanup(&config);
+
+    // Warm the in-memory meta mirror from the (now clean) meta dir:
+    // restore-candidate selection then runs in memory for the whole
+    // process lifetime (the store is re-synced after each periodic
+    // cleanup round; see the `meta_store` module).
+    let meta_store = Arc::new(MetaStore::new());
+    let meta_loaded = meta_store.resync(&config.meta_dir);
+    tracing::info!("meta_store_loaded n_entries={meta_loaded}");
 
     // Dynamically load the adapter plugins from configuration: the `PLUGINS`
     // env var / `--plugins` flag, or — when unset — the specs synthesized
@@ -219,6 +228,7 @@ async fn main() {
         request_log,
         payload_log,
         dashboard,
+        meta_store,
     };
 
     // Warn early if a configured --slot-save-path dir is missing: pruning
@@ -267,6 +277,47 @@ async fn main() {
             loop {
                 iv.tick().await;
                 let _ = sm.probe_down_backends().await;
+            }
+        });
+    }
+
+    // Periodic KV cache + meta cleanup (KV_CLEANUP_INTERVAL_SECS, default
+    // 60 s; 0 = disabled): each round, on the blocking pool, evicts per
+    // conversation prefix-chain the keys older than the newest
+    // MAX_CHAIN_KEPT_DEPTH (meta file + same-named KV files in the
+    // slot-save dirs) and re-enforces the META_MAX LRU bound. It shares
+    // no locks with the request path; see the `kv_cleanup` module for the
+    // race-safety details.
+    if config.kv_cleanup_interval_secs > 0 {
+        let cfg = Arc::clone(&state.config);
+        let meta_store = Arc::clone(&state.meta_store);
+        let interval_secs = config.kv_cleanup_interval_secs;
+        tracing::info!(
+            "kv_cleanup_enabled interval_secs={} max_chain_kept_depth={}",
+            interval_secs,
+            config.max_chain_kept_depth
+        );
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            loop {
+                iv.tick().await;
+                // All disk I/O stays on the blocking pool — never block an
+                // async worker thread (or, worse, the request path).
+                let cfg = Arc::clone(&cfg);
+                let meta_store = Arc::clone(&meta_store);
+                let handle = tokio::task::spawn_blocking(move || {
+                    let stats = lpcache::kv_cleanup::run_cleanup(&cfg);
+                    // Re-sync the in-memory meta mirror after the round:
+                    // evicted/externally changed files self-heal into the
+                    // store (and orphan slot tags are dropped) — the disk
+                    // remains the source of truth.
+                    meta_store.resync(&cfg.meta_dir);
+                    stats
+                });
+                // A failed round must not kill the loop: log and continue.
+                if let Err(e) = handle.await {
+                    tracing::warn!("kv_cleanup_round_failed: {e}");
+                }
             }
         });
     }

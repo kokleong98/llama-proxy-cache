@@ -44,7 +44,7 @@ LCP_TH=0.5        # restore a candidate sharing >=50% of blocks (default 0.1)
    default `BIG_THRESHOLD_WORDS=500`), so it runs with
    `cache_prompt=true`; after completion lpcache saves the slot's KV cache
    (`/srv/llama/kv/{model}_{key}`) and writes
-   `/srv/llama/kv_meta/{key}.meta.json` (the block-hash fingerprint).
+   `/srv/llama/kv_meta/{model}_{key}.meta.json` (the block-hash fingerprint).
 2. Second question (same document, different question): the proxy computes
    the same block hashes for the shared document portion, scans the meta
    files, finds the candidate with the best longest-common-prefix ratio,
@@ -91,6 +91,13 @@ further optimizations kick in automatically:
   skipped — the saved file already holds that key's state. (A ratio-1.0
   match against a *different* key, i.e. a genuine multi-turn extension,
   still saves.)
+- **`SKIP_SAVE_SIMILARITY_TH`** (default `0` = disabled): when set `> 0`,
+  a big request that successfully restored from a *candidate* key also
+  skips its post-request KV save when it is nearly the same KV as that
+  candidate — the shared block prefix covers more than the threshold's
+  fraction of the request's own blocks. Multi-turn extensions that add
+  only a few blocks each then save no new KV at all, limiting the
+  `action=save` API calls.
 
 **Caveats.** The saved prefix is the full conversation up to the save
 point; if the agent branches (edits earlier messages), the fingerprints
@@ -373,7 +380,7 @@ behaviors you smoke-test by hand are the behaviors the suite covers
 | Use case | Key features | Main knobs |
 |---|---|---|
 | Long repetitive prompts (§1.1) | prefix hashing, LCP restore candidate scan, KV save/restore, meta files | `BIG_THRESHOLD_WORDS`, `LCP_TH`, `META_MAX`, `WORDS_PER_BLOCK` |
-| Multi-turn sessions (§1.2) | ratio-1.0 extension, `key_affinity` routing, self-restore save skip | `SLOT_ROUTING_POLICY`, `SKIP_SAVE_ON_SELF_RESTORE` |
+| Multi-turn sessions (§1.2) | ratio-1.0 extension, `key_affinity` routing, self-restore save skip, similarity save skip | `SLOT_ROUTING_POLICY`, `SKIP_SAVE_ON_SELF_RESTORE`, `SKIP_SAVE_SIMILARITY_TH` |
 | Identical concurrent bursts (§2) | request coalescing (singleflight) | `COALESCE_REQUESTS` |
 | Deterministic repeated queries (§3) | result cache prefilter + result store | `PLUGINS: result_cache` (`ttl_secs`, `cache_streaming`, `cache_control`, `cleanup`) |
 | Multi-model endpoint (§4) | model-aware routing, per-model KV isolation | `BACKENDS[*].model_id` |

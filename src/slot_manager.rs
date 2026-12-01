@@ -43,7 +43,7 @@ pub const MAX_BACKEND_COOLDOWN: Duration = Duration::from_secs(60);
 const DRAIN_SENTINEL_NANOS: u64 = 10 * 365 * 24 * 3600 * 1_000_000_000;
 
 /// A global slot: `(backend_id, local_slot_id)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GSlot {
     pub be: usize,
     pub slot: usize,
@@ -192,7 +192,8 @@ impl SlotManager {
             .map(|_| AtomicBool::new(false))
             .collect();
         let kv_enabled: Vec<bool> = backends.iter().map(|b| b.kv_cache).collect();
-        let backend_models: Vec<Option<String>> = backends.iter().map(|b| b.model_id.clone()).collect();
+        let backend_models: Vec<Option<String>> =
+            backends.iter().map(|b| b.model_id.clone()).collect();
         tracing::info!(
             "slot_manager n_backends={} total_slots={} kv_cache={:?} model_ids={:?}",
             backends.len(),
@@ -278,8 +279,7 @@ impl SlotManager {
     pub fn drain(&self, be: usize) {
         self.drained[be].store(true, Ordering::SeqCst);
         let now = now_nanos();
-        self.down_until[be]
-            .store(now.saturating_add(DRAIN_SENTINEL_NANOS), Ordering::SeqCst);
+        self.down_until[be].store(now.saturating_add(DRAIN_SENTINEL_NANOS), Ordering::SeqCst);
         tracing::info!(
             "backend_drained be={be} (excluded from slot selection; in-flight requests finish normally)"
         );
@@ -304,7 +304,9 @@ impl SlotManager {
         if rejoined {
             tracing::info!("backend_resumed be={be} (probe healthy, re-joined the slot pool)");
         } else {
-            tracing::info!("backend_resumed be={be} (probe unhealthy, awaiting the background probe)");
+            tracing::info!(
+                "backend_resumed be={be} (probe unhealthy, awaiting the background probe)"
+            );
         }
         rejoined
     }
@@ -355,7 +357,11 @@ impl SlotManager {
                 let drained = self.drained[be].load(Ordering::SeqCst);
                 lpcache_plugins::BackendBreaker {
                     down: until > now,
-                    cooldown_secs: if drained { 0.0 } else { until.saturating_sub(now) as f64 / 1e9 },
+                    cooldown_secs: if drained {
+                        0.0
+                    } else {
+                        until.saturating_sub(now) as f64 / 1e9
+                    },
                     failure_streak: self.failure_streak[be].load(Ordering::SeqCst),
                     drained,
                 }
@@ -555,11 +561,10 @@ impl SlotManager {
     ) -> Option<(GSlot, PickReason)> {
         let now = now_nanos();
         let any_up = self.down_until.iter().enumerate().any(|(be, d)| {
-            !self.drained[be].load(Ordering::SeqCst)
-                && {
-                    let u = d.load(Ordering::SeqCst);
-                    u == 0 || now >= u
-                }
+            !self.drained[be].load(Ordering::SeqCst) && {
+                let u = d.load(Ordering::SeqCst);
+                u == 0 || now >= u
+            }
         });
         let eligible = |g: &GSlot| {
             let u = self.down_until[g.be].load(Ordering::SeqCst);
@@ -636,8 +641,10 @@ impl SlotManager {
             return self.pick(kv_model).map(|g| (g, None));
         };
         let key_free = (self.policy == RoutingPolicy::KeyAffinity).then_some(key);
-        match self.pick_filtered(|g| self.model_ok_for(g, kv_model) && self.kv_enabled[g.be], key_free)
-        {
+        match self.pick_filtered(
+            |g| self.model_ok_for(g, kv_model) && self.kv_enabled[g.be],
+            key_free,
+        ) {
             Some((g, _)) => Some((g, Some(key))),
             None => match self.pick(kv_model) {
                 Some(g) => {
@@ -682,7 +689,9 @@ impl SlotManager {
                 let key_free = (self.policy == RoutingPolicy::KeyAffinity).then_some(key);
                 match self.pick_filtered(
                     |c: &GSlot| {
-                        c.be != exclude_be && self.model_ok_for(c, kv_model) && self.kv_enabled[c.be]
+                        c.be != exclude_be
+                            && self.model_ok_for(c, kv_model)
+                            && self.kv_enabled[c.be]
                     },
                     key_free,
                 ) {
@@ -930,7 +939,8 @@ mod tests {
 
         /// Test hook: make `get_model_id` answer "unknown" (probe-unhealthy).
         fn set_models_up(&self, up: bool) {
-            self.models_up.store(up, std::sync::atomic::Ordering::SeqCst);
+            self.models_up
+                .store(up, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -1177,7 +1187,10 @@ mod tests {
 
         let c = &raw[0];
         let restores = c.restores.lock().await.clone();
-        assert_eq!(restores, vec![(0usize, "m_key-abcdef0123456789".to_string())]);
+        assert_eq!(
+            restores,
+            vec![(0usize, "m_key-abcdef0123456789".to_string())]
+        );
 
         // restore failure is reported, not swallowed
         raw[0]
@@ -1243,7 +1256,10 @@ mod tests {
     async fn save_updates_last_kv_tracking() {
         let (sm, raw) = make(1, 1);
         // a successful save leaves the slot running exactly `key`
-        let out = sm.save_after(GSlot { be: 0, slot: 0 }, "k1", "m").await.unwrap();
+        let out = sm
+            .save_after(GSlot { be: 0, slot: 0 }, "k1", "m")
+            .await
+            .unwrap();
         assert!(out.ok);
         assert!(out.call_ms >= 0.0);
         assert_eq!(
@@ -1352,7 +1368,10 @@ mod tests {
     #[tokio::test]
     async fn save_after_saves_and_marks_used() {
         let (sm, raw) = make(1, 2);
-        let out = sm.save_after(GSlot { be: 0, slot: 0 }, "k1", "m").await.unwrap();
+        let out = sm
+            .save_after(GSlot { be: 0, slot: 0 }, "k1", "m")
+            .await
+            .unwrap();
         assert!(out.ok);
         // the save API call duration is reported (a single attempt here)
         assert!(out.call_ms >= 0.0);
@@ -1387,7 +1406,11 @@ mod tests {
         raw[0]
             .save_mode
             .store(2, std::sync::atomic::Ordering::SeqCst);
-        assert!(sm.save_after(GSlot { be: 0, slot: 0 }, "k1", "m").await.is_err());
+        assert!(
+            sm.save_after(GSlot { be: 0, slot: 0 }, "k1", "m")
+                .await
+                .is_err()
+        );
         // last_used not updated -> slot 0 still "free"
         let g = sm.acquire(None, "m").await.unwrap();
         assert_eq!(g.slot, GSlot { be: 0, slot: 0 });
@@ -1403,7 +1426,10 @@ mod tests {
             .store(2, std::sync::atomic::Ordering::SeqCst);
         // 2 failed attempts + 1 successful attempt: the reported duration
         // covers all three API calls
-        let out = sm.save_after(GSlot { be: 0, slot: 0 }, "k1", "m").await.unwrap();
+        let out = sm
+            .save_after(GSlot { be: 0, slot: 0 }, "k1", "m")
+            .await
+            .unwrap();
         assert!(out.ok);
         assert!(out.call_ms >= 0.0);
         // 2 failed attempts + 1 successful attempt
@@ -1428,7 +1454,11 @@ mod tests {
         raw[0]
             .save_mode
             .store(2, std::sync::atomic::Ordering::SeqCst); // always Err
-        assert!(sm.save_after(GSlot { be: 0, slot: 0 }, "k1", "m").await.is_err());
+        assert!(
+            sm.save_after(GSlot { be: 0, slot: 0 }, "k1", "m")
+                .await
+                .is_err()
+        );
         // 1 initial attempt + the configured retries
         assert_eq!(raw[0].saves.lock().await.len(), 1 + DEFAULT_SAVE_RETRIES);
         // last_used not updated -> slot 0 still "free"
@@ -1445,7 +1475,10 @@ mod tests {
             .store(1, std::sync::atomic::Ordering::SeqCst); // always Ok(false)
         // all attempts (initial + retries) 500'd: the duration is the sum
         // over every API call that was made
-        let out = sm.save_after(GSlot { be: 0, slot: 0 }, "k1", "m").await.unwrap();
+        let out = sm
+            .save_after(GSlot { be: 0, slot: 0 }, "k1", "m")
+            .await
+            .unwrap();
         assert!(!out.ok);
         assert!(out.call_ms >= 0.0);
         assert_eq!(raw[0].saves.lock().await.len(), 1 + DEFAULT_SAVE_RETRIES);
@@ -1473,7 +1506,11 @@ mod tests {
         client
             .save_mode
             .store(2, std::sync::atomic::Ordering::SeqCst);
-        assert!(sm.save_after(GSlot { be: 0, slot: 0 }, "k1", "m").await.is_err());
+        assert!(
+            sm.save_after(GSlot { be: 0, slot: 0 }, "k1", "m")
+                .await
+                .is_err()
+        );
         // only the initial attempt, no retries
         assert_eq!(client.saves.lock().await.len(), 1);
     }
@@ -1798,7 +1835,8 @@ mod tests {
             .map(|c| Arc::clone(c) as Arc<dyn LlamaBackend>)
             .collect();
         let sm = Arc::new(
-            SlotManager::new(&backends, clients).with_save_retry(DEFAULT_SAVE_RETRIES, Duration::from_millis(1)),
+            SlotManager::new(&backends, clients)
+                .with_save_retry(DEFAULT_SAVE_RETRIES, Duration::from_millis(1)),
         );
         (sm, raw)
     }

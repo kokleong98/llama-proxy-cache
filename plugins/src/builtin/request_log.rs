@@ -7,7 +7,7 @@
 //! the lpcache pipeline fields (`lpcache-model`, `lpcache-stream`,
 //! `lpcache-key`, `lpcache-n-words`, `lpcache-is-big`, `lpcache-backend`,
 //! `lpcache-slot`, `lpcache-restored`, `lpcache-restore-call`,
-//! `lpcache-restore-candidate`, `lpcache-lcp-ratio`,
+//! `lpcache-restore-candidate`, `lpcache-lcp-ratio`, `lpcache-save-sim`,
 //! `lpcache-cache-hit`, `lpcache-coalesced`, `lpcache-reason`) and the lpcache performance
 //! fields (`lpcache-prompt-tokens`, `lpcache-completion-tokens`,
 //! `lpcache-cached-tokens`, `lpcache-prefill-ms`, `lpcache-gen-ms`,
@@ -47,7 +47,7 @@
 //! - `max_bytes` (default 10 MiB): rotation threshold; `0` = no rotation.
 //! - `keep` (default `5`): rotated generations kept (`0` = keep all).
 //! - `fields` (optional): ordered list of field names to emit — any
-//!   subset of the 36 known fields (default: all of them, W3C fields
+//!   subset of the 37 known fields (default: all of them, W3C fields
 //!   first).
 //!
 //! The `datetime` field uses UTC with millisecond precision
@@ -86,6 +86,7 @@ pub const DEFAULT_FIELDS: &[&str] = &[
     "lpcache-model",
     "lpcache-stream",
     "lpcache-key",
+    "lpcache-key-full",
     "lpcache-n-words",
     "lpcache-is-big",
     "lpcache-backend",
@@ -94,6 +95,7 @@ pub const DEFAULT_FIELDS: &[&str] = &[
     "lpcache-restore-call",
     "lpcache-restore-candidate",
     "lpcache-lcp-ratio",
+    "lpcache-save-sim",
     "lpcache-cache-hit",
     "lpcache-coalesced",
     "lpcache-reason",
@@ -177,6 +179,7 @@ fn field_value(record: &RequestLogRecord, field: &str) -> Option<String> {
         "lpcache-model" => record.model.clone(),
         "lpcache-stream" => record.stream.map(|v| v.to_string()),
         "lpcache-key" => record.key.clone(),
+        "lpcache-key-full" => record.key_full.clone(),
         "lpcache-n-words" => record.n_words.map(|v| v.to_string()),
         "lpcache-is-big" => record.is_big.map(|v| v.to_string()),
         "lpcache-backend" => record.backend.map(|v| v.to_string()),
@@ -185,6 +188,7 @@ fn field_value(record: &RequestLogRecord, field: &str) -> Option<String> {
         "lpcache-restore-call" => record.restore_call.map(|v| v.to_string()),
         "lpcache-restore-candidate" => record.restore_candidate.clone(),
         "lpcache-lcp-ratio" => record.lcp_ratio.map(|v| format!("{v:.3}")),
+        "lpcache-save-sim" => record.save_sim.map(|v| format!("{v:.3}")),
         "lpcache-cache-hit" => record.cache_hit.map(|v| v.to_string()),
         "lpcache-coalesced" => record.coalesced.map(|v| v.to_string()),
         "lpcache-reason" => record.reason.clone(),
@@ -531,6 +535,9 @@ mod tests {
             model: Some("llama.cpp".to_string()),
             stream: Some(false),
             key: Some("abcdef0123456789".to_string()),
+            key_full: Some(
+                "abcdef012345678900112233445566778899aabbccddeeff0011223344556677".to_string(),
+            ),
             n_words: Some(120),
             is_big: Some(false),
             backend: Some(0),
@@ -541,6 +548,7 @@ mod tests {
             save_ms: Some(45.6),
             restore_candidate: Some("abcdef0123456789".to_string()),
             lcp_ratio: Some(1.0),
+            save_sim: Some(0.857),
             cache_hit: Some(false),
             coalesced: Some("leader"),
             reason: None,
@@ -609,10 +617,15 @@ mod tests {
         assert_eq!(get("sc-status"), "200");
         assert_eq!(get("sc-bytes"), "17");
         assert_eq!(get("lpcache-model"), "llama.cpp");
+        assert_eq!(
+            get("lpcache-key-full"),
+            "abcdef012345678900112233445566778899aabbccddeeff0011223344556677"
+        );
         assert_eq!(get("lpcache-restored"), "true");
         assert_eq!(get("lpcache-restore-call"), "ok");
         assert_eq!(get("lpcache-restore-candidate"), "abcdef0123456789");
         assert_eq!(get("lpcache-lcp-ratio"), "1.000");
+        assert_eq!(get("lpcache-save-sim"), "0.857");
         assert_eq!(get("lpcache-coalesced"), "leader");
         assert_eq!(get("lpcache-reason"), "-"); // None -> not available
         // performance fields (deterministic mock values).
