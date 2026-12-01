@@ -4550,6 +4550,151 @@ async fn dashboard_restores_report_the_api_call_duration() {
 }
 
 #[tokio::test]
+async fn dashboard_kv_cache_rows_carry_the_full_key_for_pin_control() {
+    // The KV Cache tab's pin control needs each row's key in its full
+    // 64-hex form (the pin endpoint rejects the 16-char log form): the
+    // stats payload carries `key_full` per row, and POSTing it to
+    // `/_control/meta/pin|unpin` flips the row's `pinned` marker on the
+    // next poll.
+    let (state, _mock, _td) = make_state_dashboard(json!({}), true, RoutingPolicy::Lru).await;
+    // `state` outlives the router (the cleanup simulation below resyncs
+    // its meta store), so the router gets a clone.
+    let app = router(state.clone());
+
+    let body = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{ "role": "user", "content": words(600) }]
+    });
+    for _ in 0..2 {
+        let resp = app.clone().oneshot(post_json(&body)).await.expect("resp");
+        assert_eq!(resp.status(), 200);
+        read_body(resp).await; // dropping the body records the request
+    }
+
+    // The KV Cache tab row carries the key in full: the 64-hex sha256 the
+    // proxy computes for the conversation, and the row's `key` is its
+    // first 16 hex chars.
+    let resp = app
+        .clone()
+        .oneshot(get_req("/dashboard/api/stats"))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    let v = read_body(resp).await;
+    let kv = v["kv_cache"].as_array().unwrap();
+    assert_eq!(kv.len(), 1);
+    let key_full = kv[0]["key_full"]
+        .as_str()
+        .expect("key_full on row")
+        .to_string();
+    assert_eq!(key_full.len(), 64);
+    assert_eq!(key_full, expected_key(&words(600)));
+    assert_eq!(kv[0]["key"], &key_full[..16]);
+    assert_eq!(kv[0]["pinned"], false);
+    // the pin precheck: the row's meta file exists (the save wrote it),
+    // so the page renders an active pin button (exact full-key match
+    // against the proxy's mirror of META_DIR).
+    assert_eq!(kv[0]["meta_exists"], true);
+
+    // Pin via the operator endpoint with the row's full key (what the
+    // page's `kvPin` does)...
+    let resp = app
+        .clone()
+        .oneshot(post_req("/_control/meta/pin", &json!({ "key": key_full })))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(read_body(resp).await["pinned"], true);
+
+    // ...and the row's marker flips on the next poll (the page re-polls
+    // right after a successful pin).
+    let resp = app
+        .clone()
+        .oneshot(get_req("/dashboard/api/stats"))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(read_body(resp).await["kv_cache"][0]["pinned"], true);
+
+    // Unpin restores cleanup eligibility.
+    let resp = app
+        .clone()
+        .oneshot(post_req(
+            "/_control/meta/unpin",
+            &json!({ "key": key_full }),
+        ))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    let resp = app
+        .clone()
+        .oneshot(get_req("/dashboard/api/stats"))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(read_body(resp).await["kv_cache"][0]["pinned"], false);
+
+    // Simulate the entry being cleaned up (what the META_MAX LRU /
+    // chain-depth passes do): remove the meta file and re-sync the
+    // in-memory mirror. The row's pin precheck must flip to
+    // `meta_exists: false` (the page renders a DISABLED button, so a
+    // click can no longer throw), and pinning it now is a 404 with a
+    // message explaining why.
+    let meta_path =
+        lpcache::hashing::locate_meta(&state.config.meta_dir, &state.config.model_id, &key_full)
+            .expect("meta on disk");
+    std::fs::remove_file(&meta_path).expect("remove meta");
+    state.meta_store.resync(&state.config.meta_dir);
+
+    let resp = app
+        .clone()
+        .oneshot(get_req("/dashboard/api/stats"))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(read_body(resp).await["kv_cache"][0]["meta_exists"], false);
+
+    let resp = app
+        .clone()
+        .oneshot(post_req("/_control/meta/pin", &json!({ "key": key_full })))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 404);
+    let v = read_body(resp).await;
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("no meta file for this key"),
+        "actionable 404 body"
+    );
+
+    // The page itself wires the pin control: the JS POSTs the row's full
+    // key to the proxy's own operator endpoints (same-origin; `/_control/`
+    // traffic is excluded from the request log and the aggregates).
+    let resp = app
+        .clone()
+        .oneshot(get_req("/dashboard"))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    let html = String::from_utf8(
+        to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body")
+            .to_vec(),
+    )
+    .expect("utf8");
+    assert!(html.contains("kvPin("), "pin control JS");
+    assert!(html.contains("/_control/meta/pin"), "pin endpoint wired in");
+    assert!(
+        html.contains("/_control/meta/unpin"),
+        "unpin endpoint wired in"
+    );
+}
+
+#[tokio::test]
 async fn self_restore_skips_the_kv_save_by_default() {
     // Default (`SKIP_SAVE_ON_SELF_RESTORE=true`): a big request that
     // successfully restores its own key does not re-save the KV cache —
@@ -4636,15 +4781,25 @@ async fn skipped_save_writes_no_meta_to_disk_or_store() {
     let saves1 = mock.state.saves().await.len();
     let store_len1 = state.meta_store.len();
     let disk1 = lpcache::hashing::scan_all_meta(&state.config.meta_dir).len();
-    assert_eq!((saves1, store_len1, disk1), (1, 1, 1), "req1 must save once");
-    let key1 = lpcache::hashing::scan_all_meta(&state.config.meta_dir)[0].key.clone();
+    assert_eq!(
+        (saves1, store_len1, disk1),
+        (1, 1, 1),
+        "req1 must save once"
+    );
+    let key1 = lpcache::hashing::scan_all_meta(&state.config.meta_dir)[0]
+        .key
+        .clone();
 
     // req2 (same key): self-restore -> the save (and its meta write) is
     // skipped.
     let resp = app.clone().oneshot(post_json(&body)).await.expect("resp");
     assert_eq!(resp.status(), 200);
     read_body(resp).await;
-    assert_eq!(mock.state.saves().await.len(), saves1, "self-restore re-saved");
+    assert_eq!(
+        mock.state.saves().await.len(),
+        saves1,
+        "self-restore re-saved"
+    );
 
     // The skipped save wrote no meta: neither on disk nor in the store.
     assert!(
@@ -4656,14 +4811,21 @@ async fn skipped_save_writes_no_meta_to_disk_or_store() {
         disk1,
         "skipped save wrote a meta file"
     );
-    assert_eq!(state.meta_store.len(), store_len1, "skipped save inserted a store entry");
+    assert_eq!(
+        state.meta_store.len(),
+        store_len1,
+        "skipped save inserted a store entry"
+    );
     // The only store entry is still req1's key (a skip never re-tags: the
     // slot already ran it from the restore — the tag came from the
     // successful restore, not from a save).
     let snap = state.meta_store.snapshot();
     assert_eq!(snap.len(), 1);
     assert_eq!(snap[0].key, key1);
-    assert!(state.meta_store.live_slot(&key1).is_some(), "restore must have tagged the slot");
+    assert!(
+        state.meta_store.live_slot(&key1).is_some(),
+        "restore must have tagged the slot"
+    );
 }
 
 #[tokio::test]
@@ -4681,14 +4843,24 @@ async fn pin_endpoint_protects_entry_from_lru_prune() {
     // Unknown key -> 404 (no meta file to pin).
     let resp = app
         .clone()
-        .oneshot(post_req("/_control/meta/pin", &json!({ "key": expected_key("nope") })))
+        .oneshot(post_req(
+            "/_control/meta/pin",
+            &json!({ "key": expected_key("nope") }),
+        ))
         .await
         .expect("resp");
     assert_eq!(resp.status(), 404);
 
     // Seed the meta file on disk (a save would normally do this).
-    lpcache::hashing::write_meta(&state.config.meta_dir, &key, "pin me", &["b".into()], 100, model)
-        .expect("write meta");
+    lpcache::hashing::write_meta(
+        &state.config.meta_dir,
+        &key,
+        "pin me",
+        &["b".into()],
+        100,
+        model,
+    )
+    .expect("write meta");
     // The store is still cold (the write went straight to disk): the pin
     // must mirror the flag even before the next resync.
     assert!(state.meta_store.is_empty());
@@ -4718,7 +4890,11 @@ async fn pin_endpoint_protects_entry_from_lru_prune() {
     // the bound — with max=1 and one pinned file, nothing is pruned).
     let pruned = lpcache::hashing::prune_meta(&state.config.meta_dir, 1);
     assert!(pruned.is_empty(), "pinned entry was pruned: {pruned:?}");
-    assert!(lpcache::hashing::meta_exists(&state.config.meta_dir, model, &key));
+    assert!(lpcache::hashing::meta_exists(
+        &state.config.meta_dir,
+        model,
+        &key
+    ));
 
     // Unpin -> 200: the flag clears on disk and in the store, and the
     // entry is back in the LRU pool — with a second, OLDER unpinned file
@@ -4734,7 +4910,10 @@ async fn pin_endpoint_protects_entry_from_lru_prune() {
     )
     .expect("write meta");
     // Give the older file an older timestamp (the LRU "oldest" key).
-    let older_path = state.config.meta_dir.join(lpcache::hashing::meta_basename(model, &older_key));
+    let older_path = state
+        .config
+        .meta_dir
+        .join(lpcache::hashing::meta_basename(model, &older_key));
     let mut older_meta: lpcache::hashing::Meta =
         serde_json::from_str(&std::fs::read_to_string(&older_path).expect("read")).expect("meta");
     older_meta.timestamp = 1.0;
@@ -4759,7 +4938,11 @@ async fn pin_endpoint_protects_entry_from_lru_prune() {
     // entry: the older (unpinned) file is pruned, this one stays.
     let pruned = lpcache::hashing::prune_meta(&state.config.meta_dir, 1);
     assert_eq!(pruned, vec![(older_key.clone(), model.to_string())]);
-    assert!(lpcache::hashing::meta_exists(&state.config.meta_dir, model, &key));
+    assert!(lpcache::hashing::meta_exists(
+        &state.config.meta_dir,
+        model,
+        &key
+    ));
 }
 
 #[tokio::test]
@@ -4768,10 +4951,17 @@ async fn pin_endpoint_rejects_malformed_body() {
     let app = router(state);
     // missing key / empty key / non-string key -> 400
     for body in [json!({}), json!({ "key": "" }), json!({ "key": 42 })] {
-        let resp = app.clone().oneshot(post_req("/_control/meta/pin", &body)).await.expect("resp");
+        let resp = app
+            .clone()
+            .oneshot(post_req("/_control/meta/pin", &body))
+            .await
+            .expect("resp");
         assert_eq!(resp.status(), 400, "body {body} must be a 400");
         let v = read_body(resp).await;
-        assert!(v["error"].as_str().is_some(), "body {body} must carry an error");
+        assert!(
+            v["error"].as_str().is_some(),
+            "body {body} must carry an error"
+        );
     }
 }
 

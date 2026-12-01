@@ -120,11 +120,14 @@ full prefill cost every time.
    request path, and a key restored in the meantime is never evicted
    (its meta file is re-checked right before removal).
     A meta entry can be **pinned** to exclude it from every cleanup path — `POST
-    /_control/meta/pin` (body `{"key": "<64-hex>"}`; `unpin` to release)
+    /_control/meta/pin` (body `{"key": "<64-hex>"}`; `unpin` to release), or the
+    **Pin / Unpin** button on the entry’s row in the dashboard’s KV Cache tab,
     sets the `pinned` flag in the entry’s meta file, which survives
     restarts. Pinned entries are never pruned by the `META_MAX` LRU or the
     chain-depth rule and do not count toward `META_MAX` or occupy a chain
-    depth slot — pinning an entry never displaces another.
+    depth slot — pinning an entry never displaces another. The dashboard
+    prechecks the pin on every poll: a row whose meta file has already been
+    cleaned up shows a disabled button instead of a pin that would 404.
 8. **Request log** (optional) — when `REQUEST_LOG` is enabled, every
    finished request (including failed ones) becomes one W3C Extended Log
    Format (XLF) record appended to a size-rotated file — see [Request
@@ -472,14 +475,14 @@ The KPI cards show the run's outcome: 50 requests, 100 % success (errors
 meta files (under `META_MAX=10`, so nothing was pruned), 0/8 slots in
 flight (the load had finished when the shot was taken), an average
 end-to-end duration of 1 ms (mock) and the proxy's own footprint — average
-CPU 0.60 ms per request (29.8 ms total), disk writes 0.17 MB (the KV slot
-files landing in the shared folder), peak RAM 8.76 MB. The **throughput**
-panel plots the run as 5-second buckets — 17 / 18 / 15 requests, 85 / 90 /
-75 completion tokens, and 136 / 144 / 120 *cached (restored) prompt
-tokens* per bucket — and the **resources** panel the proxy's own per-bucket
-CPU ms, peak RAM and disk I/O. Every chart overlays its p50/p95 percentile
-lines as described above, and the filter bar's **bar / line** toggle
-re-draws the same bars as a continuous line.
+CPU 0.63 ms per request (31.7 ms total), disk writes 0.18 MB (the KV slot
+files landing in the shared folder), peak RAM 9.23 MB. The **throughput**
+panel plots the run as 5-second buckets — 11 / 18 / 17 / 4 requests,
+55 / 90 / 85 / 20 completion tokens, and 88 / 144 / 136 / 32 *cached
+(restored) prompt tokens* per bucket — and the **resources** panel the
+proxy's own per-bucket CPU ms, peak RAM and disk I/O. Every chart
+overlays its p50/p95 percentile lines as described above, and the filter
+bar's **bar / line** toggle re-draws the same bars as a continuous line.
 
 **Backends tab**:
 
@@ -524,7 +527,12 @@ column shows the requests spread across all 8 slots of the 4 backends.
 
 The per-key table, sorted by restore count: 6 distinct keys (the big
 prompts), 27 restores in total — **all warm** — restore API total 0.00 ms
-(every restore was a zero-wire-call skip) vs save API total 0.92 ms. The
+(every restore was a zero-wire-call skip) vs save API total 1.03 ms. The
+**pin** column carries a per-row Pin / Unpin control that posts the key's
+full 64-hex form to the proxy's `/_control/meta/pin|unpin` operator
+endpoints — a pinned key is excluded from every cleanup path and its meta
+file survives a restart, and the row shows a ⭐ marker (in the shot 2 of the
+6 keys are pinned — those rows read **Unpin** — the rest **Pin**). The
 *backend* / *slot* columns show where each key was last active — spread
 across all four backends, which only works because they share one KV
 folder. The table tracks keys in memory for the proxy's lifetime, while the
@@ -593,14 +601,14 @@ words appended — the second request logs
 
 The suite spans the core proxy (`lpcache`), the adapter plugin library
 (`lpcache-plugins`) and the configurator (`lpcache-config`) across unit,
-integration and doc tests — **379 passing tests** plus **2 ignored** doc
+integration and doc tests — **396 passing tests** plus **2 ignored** doc
 tests:
 
 | Suite | Location | Tests | Command |
 | --- | --- | ---: | --- |
 | Core proxy units | `src/` | 151 | `cargo test -p lpcache --lib` |
-| Plugin library units | `plugins/src/` | 114 | `cargo test -p lpcache-plugins --lib` |
-| Proxy integration (end-to-end) | `tests/api.rs` | 84 | `cargo test -p lpcache --test api` |
+| Plugin library units | `plugins/src/` | 115 | `cargo test -p lpcache-plugins --lib` |
+| Proxy integration (end-to-end) | `tests/api.rs` | 85 | `cargo test -p lpcache --test api` |
 | Backend-client integration | `tests/client.rs` | 15 | `cargo test -p lpcache --test client` |
 | Configurator units | `configurator/src/` | 29 | `cargo test -p lpcache-config` |
 | Plugin doc tests | `plugins/src/` | 3 (1 + 2 ignored) | `cargo test -p lpcache-plugins --doc` |
@@ -613,7 +621,7 @@ name filter (e.g. `cargo test -p lpcache --test api restore`) or add
 
 Unit tests live in `#[cfg(test)]` modules next to the code they cover.
 
-- **Config & CLI** (`config.rs`, 44): defaults and env fallbacks
+- **Config & CLI** (`config.rs`, 45): defaults and env fallbacks
   (`META_DIR`, `META_MAX`, `SLOT_SAVE_PATH`, `API_KEY`, non-numeric values),
   `BACKENDS` JSON parsing (incl. per-backend `slot_save_path` / `kv_cache`
   / `model_id`, invalid-JSON fallback), the per-backend `model_id`
@@ -627,14 +635,18 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
   invalid → default with a warning) and `PLUGINS` / legacy
   `PREFILTER_*` / `REQUEST_LOG*` / `REQUEST_PAYLOAD_DIR` spec synthesis and
   precedence.
-- **Hashing & meta files** (`hashing.rs`, 24): raw-prefix construction
+- **Hashing & meta files** (`hashing.rs`, 33): raw-prefix construction
   (join/strip, empty/missing, non-string content), word tokenization, block
-  hashing, LCP ratio, SHA256 known vectors, meta-file round-trip and scanning
+  hashing, LCP ratio, block similarity (`block_similarity`), SHA256 known
+  vectors, meta-file round-trip and scanning
   (corrupt/extension/missing-dir), timestamp bump, restore-candidate
-  filtering/thresholds and best-ratio pick, LRU meta pruning (incl. the
-  pruned entry's model id for KV-file removal), startup corrupt-meta
-  cleanup (`clean_corrupt_meta`), and the model-prefixed KV
-  cache filename (`kv_basename`).
+  filtering/thresholds and best-ratio pick, LRU meta pruning (pin-aware —
+  pinned entries are never pruned and don't count toward the bound — incl.
+  the pruned entry's model id for KV-file removal), startup corrupt-meta
+  cleanup (`clean_corrupt_meta`), the model-prefixed KV cache / meta
+  filenames (`kv_basename` / `meta_basename`), the legacy bare-meta
+  migration (`locate_meta` / `write_meta` / `touch_meta`) and pin
+  persistence (`set_pinned`, `Meta.pinned`).
 - **Coalescing / single-flight** (`coalesce.rs`, 5): leader/follower entry,
   group forget, finish waking waiters with the outcome (incl. the
   early-finish wakeup race), ordered SSE append/drain.
@@ -654,11 +666,11 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
   backoff, success/probe recovery) and the runtime drain control
   (drain/resume: unconditional exclusion — even the all-down fail-open
   path — success/probe no-ops, probe-based re-join).
-- **Process sampling** (`procsample.rs`, 6): `/proc` status/io parsing
+- **Process sampling** (`procsample.rs`, 7): `/proc` status/io parsing
   (the memory gauges and disk counters; other/malformed lines ignored),
   saturating per-field delta, and live-sampling monotonicity.
 
-### Plugin library units — `lpcache-plugins` (114, `plugins/src/`)
+### Plugin library units — `lpcache-plugins` (115, `plugins/src/`)
 
 - **Registry** (`registry.rs`, 11): builtin registration and idempotent
   global registry, custom-plugin registration, unknown/wrong-kind errors,
@@ -689,7 +701,7 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
   payload files with `{seq}-{timestamp}-{key16}` names, unique names per
   request (incl. concurrent writers), `nokey` fallback for unparseable
   payloads, `.bin` for non-UTF-8 payloads, factory `dir` validation.
-- **`dashboard`** (`dashboard.rs`, 22): factory defaults/validation, stats
+- **`dashboard`** (`dashboard.rs`, 23): factory defaults/validation, stats
   path join, counters/time-series/recent updates (incl. the per-request
   and per-bucket process resource fields — CPU ms, disk bytes read/written,
   peak RAM), resource metrics absent when records lack them, `?since`

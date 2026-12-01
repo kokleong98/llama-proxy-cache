@@ -80,9 +80,7 @@ impl MetaStore {
         let mut inner = self.inner.lock().unwrap();
         inner.by_key = metas.iter().map(|m| (m.key.clone(), m.clone())).collect();
         let keys: std::collections::HashSet<String> = inner.by_key.keys().cloned().collect();
-        inner
-            .slot_key
-            .retain(|_, (k, _)| keys.contains(k.as_str()));
+        inner.slot_key.retain(|_, (k, _)| keys.contains(k.as_str()));
         inner.by_key.len()
     }
 
@@ -126,7 +124,13 @@ impl MetaStore {
     /// pinned something unknown — callers map that to a 404); the in-
     /// memory entry is still refreshed from the rewritten file so a
     /// cold-store pin does not wait for the next resync.
-    pub fn pin(&self, meta_dir: &Path, model_id: &str, key: &str, pinned: bool) -> std::io::Result<bool> {
+    pub fn pin(
+        &self,
+        meta_dir: &Path,
+        model_id: &str,
+        key: &str,
+        pinned: bool,
+    ) -> std::io::Result<bool> {
         let res = hashing::set_pinned(meta_dir, model_id, key, pinned)?;
         // Mirror the flag (and the rewritten file's exact content) in
         // memory. Re-reading the file keeps the store byte-faithful to
@@ -148,7 +152,12 @@ impl MetaStore {
     /// Whether `key`'s mirrored entry is pinned (in-memory only — the
     /// disk file is the source of truth; a missing entry is `false`).
     pub fn is_pinned(&self, key: &str) -> bool {
-        self.inner.lock().unwrap().by_key.get(key).is_some_and(|m| m.pinned)
+        self.inner
+            .lock()
+            .unwrap()
+            .by_key
+            .get(key)
+            .is_some_and(|m| m.pinned)
     }
 
     /// The keys whose mirrored entry is pinned (sorted, for a stable
@@ -164,6 +173,18 @@ impl MetaStore {
             .map(|m| m.key.clone())
             .collect();
         let mut v = v;
+        v.sort();
+        v
+    }
+
+    /// Every key the store currently mirrors (full 64-hex forms, sorted
+    /// for a stable dashboard view) — i.e. the keys whose meta file
+    /// currently exists on disk (modulo the resync interval, see the
+    /// module docs). The dashboard's KV Cache tab uses this to precheck
+    /// pinability: a row whose key is absent here has already been
+    /// cleaned up, so pinning it would only 404.
+    pub fn keys(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.inner.lock().unwrap().by_key.keys().cloned().collect();
         v.sort();
         v
     }
@@ -237,7 +258,13 @@ impl MetaStore {
 
     /// A copy of the in-memory meta set (all models).
     pub fn snapshot(&self) -> Vec<Meta> {
-        self.inner.lock().unwrap().by_key.values().cloned().collect()
+        self.inner
+            .lock()
+            .unwrap()
+            .by_key
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Number of mirrored meta entries.

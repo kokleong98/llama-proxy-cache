@@ -299,13 +299,7 @@ pub fn find_best_restore_candidate(
     th: f64,
     model_id: &str,
 ) -> Option<(String, f64, usize)> {
-    find_best_restore_candidate_metas(
-        &scan_all_meta(meta_dir),
-        req_blocks,
-        wpb,
-        th,
-        model_id,
-    )
+    find_best_restore_candidate_metas(&scan_all_meta(meta_dir), req_blocks, wpb, th, model_id)
 }
 
 /// Block similarity of a request's key to the restore candidate it was
@@ -580,7 +574,12 @@ pub fn prune_meta(meta_dir: &Path, max: usize) -> Vec<(String, String)> {
 /// restart (it is the on-disk truth) and every cleanup path — `prune_meta`
 /// and the `kv_cleanup` chain-depth eviction — re-reads it each round, so
 /// the pin only has to live in the one meta file.
-pub fn set_pinned(meta_dir: &Path, model_id: &str, key: &str, pinned: bool) -> std::io::Result<bool> {
+pub fn set_pinned(
+    meta_dir: &Path,
+    model_id: &str,
+    key: &str,
+    pinned: bool,
+) -> std::io::Result<bool> {
     let path = locate_meta(meta_dir, model_id, key)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "meta file not found"))?;
     let txt = std::fs::read_to_string(&path)?;
@@ -1107,7 +1106,10 @@ mod tests {
             .map(|m| m.key.clone())
             .collect();
         remaining.sort();
-        assert_eq!(remaining, vec!["kd".to_string(), "ke".to_string(), "kp".to_string()]);
+        assert_eq!(
+            remaining,
+            vec!["kd".to_string(), "ke".to_string(), "kp".to_string()]
+        );
 
         // Unpinning puts the entry back in the LRU pool: kp (oldest) is now
         // pruned down to max=2, leaving the two newest (kd, ke).

@@ -8,38 +8,39 @@ documents every test with its exact runnable filter, sync/async kind and
 source line, plus the module's fixtures/helpers, how to run just that
 module, and a coverage map of the surface it exercises.
 
-**Total: 317 test cases** — 116 lpcache unit + 113 lpcache-plugins
-unit + 73 API integration + 15 client integration.
+**Total: 311 test cases** — 127 lpcache unit + 84 lpcache-plugins
+unit + 85 API integration + 15 client integration.
 
 | # | Suite | Location | Tests | Kinds |
 |---|-------|----------|-------|-------|
-| 1 | [Configuration (env vars, CLI, precedence, `PLUGINS` specs)](01-configuration.md) | `src/config.rs` | 44 | 44 sync |
+| 1 | [Configuration (env vars, CLI, precedence, `PLUGINS` specs)](01-configuration.md) | `src/config.rs` | 45 | 45 sync |
 | 2 | [Prefilter plugins (keyword, chain)](02-prefilter-plugins.md) | `plugins/src/builtin/keyword.rs`, `chain.rs` | 14 | 10 async + 4 sync |
-| 3 | [Hashing, meta files, pruning](03-hashing.md) | `src/hashing.rs` | 24 | 24 sync |
+| 3 | [Hashing, meta files, pruning](03-hashing.md) | `src/hashing.rs` | 33 | 33 sync |
 | 4 | [Request coalescing (`SingleFlight`)](04-coalescing.md) | `src/coalesce.rs` | 5 | 3 sync + 2 async |
 | 5 | [llama backend client plugin](05-llama-backend-plugin.md) | `plugins/src/builtin/llama.rs` | 5 | 4 sync + 1 async |
-| 6 | [Slot management (selection, locks, breaker, drain)](06-slot-management.md) | `src/slot_manager.rs` | 36 | 36 async |
-| 7 | [API end-to-end (proxy ↔ mock llama.cpp)](07-api-e2e.md) | `tests/api.rs` | 77 | 77 async |
+| 6 | [Slot management (selection, locks, breaker, drain)](06-slot-management.md) | `src/slot_manager.rs` | 44 | 44 async |
+| 7 | [API end-to-end (proxy ↔ mock llama.cpp)](07-api-e2e.md) | `tests/api.rs` | 85 | 85 async |
 | 8 | [Backend client — HTTP behavior](08-backend-client.md) | `tests/client.rs` | 15 | 15 async |
 | 9 | [Result cache plugin](09-result-cache-plugin.md) | `plugins/src/builtin/result_cache.rs` | 23 | 12 sync + 11 async |
-| 10 | [Plugin registry (specs, loading, chaining)](10-plugin-registry.md) | `plugins/src/registry.rs` | 10 | 10 sync |
+| 10 | [Plugin registry (specs, loading, chaining)](10-plugin-registry.md) | `plugins/src/registry.rs` | 11 | 11 sync |
 | 11 | [Request log plugin (W3C-XLF format, rotation)](11-request-log-plugin.md) | `plugins/src/builtin/request_log.rs` | 14 | 14 sync |
 | 12 | [Qwen guard prefilter (Qwen3Guard-Gen safety check)](12-qwen-guard-plugin.md) | `plugins/src/builtin/qwen_guard.rs` | 17 | 8 sync + 9 async |
 
-The module pages catalog 284 of the 358 tests; the remaining 74 (the
-22 `dashboard` + 8 `payload_log` plugin unit tests, the 7 `procsample`
-and 6 `mock_backend` unit tests, and 1 registry unit test — none with a
-dedicated module page — plus the 29 `lpcache-config` configurator unit
-tests and 1 doctest) run in the same suites and pass under
+The module pages catalog 311 of the 396 tests; the remaining 85 (the
+`kv_cleanup` chain-eviction + periodic-cleanup, `meta_store`
+in-memory-mirror and `procsample` /proc-parsing lpcache unit tests, the
+`dashboard` and `payload_log` plugin unit tests — none with a dedicated
+module page — plus the 29 `lpcache-config` configurator unit tests and
+1 doctest) run in the same suites and pass under
 `cargo test --workspace`.
 
 ## How to run
 
 ```sh
-cargo test --workspace        # full regression suite (359 tests incl. 1 doctest, ~4 s)
-cargo test --lib              # 123 lpcache unit tests only
-cargo test -p lpcache-plugins # 114 plugin library unit tests
-cargo test --test api         # 77 API integration tests
+cargo test --workspace        # full regression suite (396 tests incl. 1 doctest, ~4 s)
+cargo test --lib              # 151 lpcache unit tests only
+cargo test -p lpcache-plugins # 115 plugin library unit tests
+cargo test --test api         # 85 API integration tests
 cargo test --test client      # 15 client integration tests
 cargo test -p lpcache-config  # 29 configurator unit tests
 cargo test <name-substring>   # run a single test by name filter
@@ -82,8 +83,69 @@ client-disconnect behaviour.
 | Dashboard plugin (`dashboard` spec in `PLUGINS`, Rust-only feature) | 22 plugin unit tests (counters — incl. the process resource metrics (CPU ms / disk bytes / peak RAM), the `?backend` filter (index scopes + the `cached`, `coalesced` and `coalesced_groups` scopes), per-scope recent rings, the series percentiles (per-request and overall p50/p95, incl. the coarsening merge), `?since` range scoping, bucket pruning/coarsening, chart rendering, the backends table's drain flag, self-contained HTML) + 7 E2E tests |
 | KV cache save auto-retry (`SAVE_RETRIES` / `SAVE_RETRY_DELAY_MS`, Rust-only feature) | `save_after_retries_until_success`, `save_after_retries_exhausted_propagates_error`, `save_after_retries_exhausted_500_returns_false`, `save_after_no_retry_when_retries_disabled` (unit), `save_retry_env_and_cli` (config) |
 | Upstream abort on client cancel/disconnect | `nonstream_client_cancel_aborts_upstream`, `stream_client_cancel_aborts_upstream_over_tcp` |
-**Suite health (2026-11-24).** 359/359 passing, clippy clean, ~4 s wall
+| Model-aware routing (per-backend `model_id`, Rust-only feature) | `backends_model_id_parsed_and_routing_enabled` / `backends_model_id_mixed_is_validation_error` (config), `model_routing_picks_only_matching_backend` / `model_routing_unknown_model_has_no_eligible_slot` / `model_routing_restore_lands_on_matching_backend` / `model_routing_down_matching_backend_fails` / `model_routing_excluding_respects_model` / `model_routing_save_filename_prefix` / `no_model_ids_every_backend_eligible` (unit), `multi_model_routes_by_request_model` / `multi_model_unknown_model_is_404` / `multi_model_lists_configured_ids` / `multi_model_cache_isolated_per_model` (E2E) |
+| KV save skip (`SKIP_SAVE_ON_SELF_RESTORE` / `SKIP_SAVE_SIMILARITY_TH`, Rust-only feature) | `skip_save_on_self_restore_flag` (config), `block_similarity_prefix_share_of_request_blocks` (unit), `self_restore_skips_the_kv_save_by_default` / `skipped_save_writes_no_meta_to_disk_or_store` / `warm_self_restore_skips_save_when_meta_exists` / `warm_self_restore_heals_missing_meta` / `skip_save_similarity_th_skips_high_similarity_extension` / `skip_save_similarity_th_equality_skips` / `skip_save_similarity_th_zero_keeps_always_save` (E2E) |
+| KV-cache pin control (`POST /_control/meta/pin|unpin`, Rust-only feature) | `set_pinned_roundtrip_and_missing_key` / `meta_without_pinned_field_deserializes_unpinned` / `prune_meta_never_removes_pinned_and_excludes_them_from_bound` (unit), `pin_endpoint_protects_entry_from_lru_prune` / `pin_endpoint_rejects_malformed_body` / `dashboard_kv_cache_rows_carry_the_full_key_for_pin_control` (E2E) |
+| Payload-log plugin (`REQUEST_PAYLOAD_DIR` / a `payload_log` spec, Rust-only feature) | `request_payload_dir_env_and_spec` / `request_payload_dir_cli` (config), `load_payload_loggers_zero_one_many` (registry), `payload_log_writes_one_file_per_request` (E2E) |
+**Suite health (2026-11-30).** 396/396 passing, clippy clean, ~4 s wall
 clock. Timing-sensitive tests use explicit delays with bounded 5 s waits.
+On 2026-11-30 the post-request KV save skip, the KV-cache pin control and
+the `payload_log` plugin landed. Two save-skip rules limit KV save API
+calls: `SKIP_SAVE_ON_SELF_RESTORE` (default on) skips the save when a
+request successfully restored its own key (the file already holds that
+state; ratio-1.0 prefix matches still save), and `SKIP_SAVE_SIMILARITY_TH`
+(default 0 = off) skips the save of a restored request whose block
+similarity to the restore candidate (`block_similarity` — the shared-block
+prefix's share of the request's blocks) meets or exceeds the threshold; a
+skipped save writes no meta to disk or the store. A warm self-restore
+trusts the KV file only while its meta is on disk — a missing meta heals
+on the next save. New KV-cache pin control (`POST
+/_control/meta/pin|unpin`) writes `Meta.pinned` to disk first, mirrors it
+into the in-memory meta store, and excludes pinned entries from every
+cleanup path (LRU `META_MAX` and chain-depth eviction never remove a
+pinned key and pinned keys don't count toward the bound); the dashboard
+KV-Cache rows precheck pinability against the meta mirror (`meta_exists`)
+and carry the full 64-hex key for the pin POST. The built-in `payload_log`
+plugin (`REQUEST_PAYLOAD_DIR`) captures each chat request's raw payload +
+headers as it arrives (malformed/rejected requests captured as `-nokey`).
+New cases: config `skip_save_on_self_restore_flag`,
+`request_payload_dir_env_and_spec`, `request_payload_dir_cli`; hashing
+`block_similarity_prefix_share_of_request_blocks`,
+`set_pinned_roundtrip_and_missing_key`,
+`meta_without_pinned_field_deserializes_unpinned`,
+`prune_meta_never_removes_pinned_and_excludes_them_from_bound`; registry
+`load_payload_loggers_zero_one_many`; E2E `self_restore_skips_the_kv_save_by_default`,
+`skipped_save_writes_no_meta_to_disk_or_store`,
+`warm_self_restore_skips_save_when_meta_exists`,
+`warm_self_restore_heals_missing_meta`,
+`skip_save_similarity_th_skips_high_similarity_extension` / `_equality_skips` /
+`_zero_keeps_always_save`, `pin_endpoint_protects_entry_from_lru_prune`,
+`pin_endpoint_rejects_malformed_body`, `payload_log_writes_one_file_per_request`;
+dashboard `dashboard_restores_report_the_api_call_duration` and
+`dashboard_kv_cache_rows_carry_the_full_key_for_pin_control`.
+On 2026-11-24 backend routing by model id landed. A per-backend `model_id`
+in `BACKENDS` (all-or-nothing) makes the request's lowercased model part of
+the cache-key hash, restricts a request to backends serving that model
+(case-insensitive), 404s an unknown model (listing the available ids), and
+names every KV/meta file `{lowercase(model_id)}_{key}`; `/v1/models`
+advertises the configured ids. Pre-model-prefix meta files
+(`{key}.meta.json`) are migrated to the prefixed name by the next
+save/touch. New cases: config `backends_model_id_parsed_and_routing_enabled`,
+`backends_model_id_mixed_is_validation_error`; hashing
+`meta_basename_lowercases_model`, `locate_meta_prefixed_legacy_and_suffix_shapes`,
+`write_meta_migrates_legacy_bare_file`,
+`touch_meta_migrates_legacy_bare_name`,
+`kv_basename_lowercases_model_and_keeps_key`,
+`prune_meta_recovers_model_from_prefixed_corrupt_name`; slot manager
+`model_routing_picks_only_matching_backend`,
+`model_routing_unknown_model_has_no_eligible_slot`,
+`model_routing_restore_lands_on_matching_backend`,
+`model_routing_down_matching_backend_fails`,
+`model_routing_excluding_respects_model`,
+`model_routing_save_filename_prefix`, `no_model_ids_every_backend_eligible`;
+E2E `multi_model_routes_by_request_model`, `multi_model_unknown_model_is_404`,
+`multi_model_lists_configured_ids`, `multi_model_cache_isolated_per_model`,
+`legacy_bare_meta_file_is_migrated_to_prefixed_name_on_next_save`.
 On 2026-11-24 the runtime backend drain control landed (+11 cases):
 `SlotManager` gained the operator drain state (a drained backend is
 excluded from slot selection *unconditionally* — the all-down fail-open

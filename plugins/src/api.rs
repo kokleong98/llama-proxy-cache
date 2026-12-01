@@ -344,6 +344,12 @@ pub struct RequestLogRecord {
     pub stream: Option<bool>,
     /// `lpcache-key`: the request's KV cache key (first 16 hex chars).
     pub key: Option<String>,
+    /// `lpcache-key-full`: the request's KV cache key in full (the 64-hex
+    /// sha256 — the full form of `lpcache-key`, which is its first 16 hex
+    /// chars; present whenever `lpcache-key` is present). The dashboard's
+    /// KV Cache tab carries it on each row so its pin control can POST the
+    /// key to the proxy's `/_control/meta/pin|unpin` operator endpoints.
+    pub key_full: Option<String>,
     /// `lpcache-n-words`: word count of the concatenated message contents.
     pub n_words: Option<usize>,
     /// `lpcache-is-big`: `true` when the request is cache-eligible
@@ -661,6 +667,14 @@ pub struct ProxyStatus {
     /// keys, sorted; the dashboard shows a pin marker on the matching
     /// KV Cache tab rows (16-char prefix match, like the `live_kv` merge).
     pub pinned_keys: Vec<String>,
+    /// Every KV cache key whose meta file currently exists (the
+    /// in-memory mirror of `META_DIR`, full 64-hex sha256 keys, sorted).
+    /// The dashboard's KV Cache tab uses it to precheck pinability per
+    /// row (exact match on the row's `key_full`): a row whose key is
+    /// absent has already been cleaned up (META_MAX LRU / chain depth),
+    /// so the pin button is rendered disabled instead of POSTing a pin
+    /// that would 404.
+    pub meta_keys: Vec<String>,
 }
 
 /// The backend scope of a dashboard stats query (the `?backend` query

@@ -527,7 +527,10 @@ mod tests {
         );
         // an unchanged key is still planned
         set_meta_ts(&meta_dir, "k2", 200.0);
-        assert_eq!(meta_still_planned(&meta_dir, "m", "k2", 200.0), StillPlanned::Unchanged);
+        assert_eq!(
+            meta_still_planned(&meta_dir, "m", "k2", 200.0),
+            StillPlanned::Unchanged
+        );
     }
 
     #[test]
@@ -535,14 +538,20 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         // A missing file (in every name shape) counts as still planned
         // (idempotent removal).
-        assert_eq!(meta_still_planned(td.path(), "m", "nope", 1.0), StillPlanned::Unchanged);
+        assert_eq!(
+            meta_still_planned(td.path(), "m", "nope", 1.0),
+            StillPlanned::Unchanged
+        );
     }
 
     #[test]
     fn toctou_corrupt_meta_is_not_still_planned() {
         let td = tempfile::tempdir().unwrap();
         std::fs::write(td.path().join("bad.meta.json"), "not json").unwrap();
-        assert_eq!(meta_still_planned(td.path(), "m", "bad", 1.0), StillPlanned::Changed);
+        assert_eq!(
+            meta_still_planned(td.path(), "m", "bad", 1.0),
+            StillPlanned::Changed
+        );
     }
 
     #[test]
@@ -553,10 +562,7 @@ mod tests {
         // k1 was planned for eviction at scan time...
         let snapshot = scan_all_meta(&meta_dir);
         let planned = plan_evictions(&snapshot, 1);
-        let k1 = planned
-            .iter()
-            .find(|p| p.key == "k1")
-            .expect("k1 planned");
+        let k1 = planned.iter().find(|p| p.key == "k1").expect("k1 planned");
         // ...then the operator pinned it: the re-check must skip it.
         crate::hashing::set_pinned(&meta_dir, "m", "k1", true).unwrap();
         assert_eq!(

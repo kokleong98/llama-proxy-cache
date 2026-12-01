@@ -86,6 +86,7 @@ pub const DEFAULT_FIELDS: &[&str] = &[
     "lpcache-model",
     "lpcache-stream",
     "lpcache-key",
+    "lpcache-key-full",
     "lpcache-n-words",
     "lpcache-is-big",
     "lpcache-backend",
@@ -178,6 +179,7 @@ fn field_value(record: &RequestLogRecord, field: &str) -> Option<String> {
         "lpcache-model" => record.model.clone(),
         "lpcache-stream" => record.stream.map(|v| v.to_string()),
         "lpcache-key" => record.key.clone(),
+        "lpcache-key-full" => record.key_full.clone(),
         "lpcache-n-words" => record.n_words.map(|v| v.to_string()),
         "lpcache-is-big" => record.is_big.map(|v| v.to_string()),
         "lpcache-backend" => record.backend.map(|v| v.to_string()),
@@ -533,6 +535,9 @@ mod tests {
             model: Some("llama.cpp".to_string()),
             stream: Some(false),
             key: Some("abcdef0123456789".to_string()),
+            key_full: Some(
+                "abcdef012345678900112233445566778899aabbccddeeff0011223344556677".to_string(),
+            ),
             n_words: Some(120),
             is_big: Some(false),
             backend: Some(0),
@@ -612,6 +617,10 @@ mod tests {
         assert_eq!(get("sc-status"), "200");
         assert_eq!(get("sc-bytes"), "17");
         assert_eq!(get("lpcache-model"), "llama.cpp");
+        assert_eq!(
+            get("lpcache-key-full"),
+            "abcdef012345678900112233445566778899aabbccddeeff0011223344556677"
+        );
         assert_eq!(get("lpcache-restored"), "true");
         assert_eq!(get("lpcache-restore-call"), "ok");
         assert_eq!(get("lpcache-restore-candidate"), "abcdef0123456789");

@@ -92,7 +92,11 @@
 //! were warm, i.e. the picked slot already ran the KV, so the restore API
 //! call was skipped — the total duration of the restore API calls for the
 //! key, its created time, the last-restore time, and the backend/slot that
-//! served it, sorted by the highest count). A
+//! served it, sorted by the highest count; its pin column holds a per-row
+//! Pin / Unpin button that POSTs the key's full 64-hex form to the proxy's
+//! own `/_control/meta/pin|unpin` operator endpoints — a pinned entry is
+//! excluded from every cleanup path and the pin survives proxy restarts —
+//! with a star marker on pinned rows). A
 //! time-filter dropdown, grouped into presets (30 seconds, 1 minute, 5
 //! minutes, 15 minutes) and other (custom time, or all time), and a
 //! backend-filter dropdown (default: all backends — no filtering; an
@@ -167,7 +171,7 @@ pub const MAX_KV_KEYS: usize = 512;
 /// most recently restored or saved (unix seconds). A key enters the tally
 /// on its first successful restore *or* its first completed KV save (a
 /// save-only key has a restore count of 0).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct KvEntry {
     /// Lifetime count of successful KV restores for this key.
     pub count: u64,
@@ -192,6 +196,11 @@ pub struct KvEntry {
     pub backend: Option<usize>,
     /// The slot that served the most recent restore or save.
     pub slot: Option<usize>,
+    /// The key's full 64-hex sha256 form (the tally's map key is the
+    /// 16-char log form) — the KV Cache tab's pin control POSTs it to the
+    /// proxy's `/_control/meta/pin|unpin` operator endpoints (`None` when
+    /// no record carried it: the row then shows no pin button).
+    pub key_full: Option<String>,
 }
 
 fn default_path() -> String {
@@ -1177,6 +1186,7 @@ impl Inner {
         {
             self.touch_kv(
                 key.to_string(),
+                record.key_full.clone(),
                 now,
                 record.backend,
                 record.slot,
@@ -1230,7 +1240,7 @@ impl Inner {
                 restore_call: record.restore_call.map(|s| s.to_string()),
                 restore_candidate: record.restore_candidate.clone(),
                 lcp_ratio: record.lcp_ratio,
-            save_sim: record.save_sim,
+                save_sim: record.save_sim,
                 restore_ms: record.restore_ms,
                 save_ms: record.save_ms,
                 is_big: record.is_big,
@@ -1280,11 +1290,15 @@ impl Inner {
     /// "created" time is kept); a new key records `now` as its creation
     /// time (a save-only key starts with a restore count of 0) and, when
     /// the cap is reached, first evicts the lowest-count key (so the
-    /// most-restored keys survive).
+    /// most-restored keys survive). `key_full` is the key's full 64-hex
+    /// form (the map key is the 16-char log form) and is remembered on the
+    /// entry for the KV Cache tab's pin control (a later event upgrades an
+    /// entry that first appeared without one).
     #[allow(clippy::too_many_arguments)]
     fn touch_kv(
         &mut self,
         key: String,
+        key_full: Option<String>,
         now: u64,
         backend: Option<usize>,
         slot: Option<usize>,
@@ -1309,6 +1323,11 @@ impl Inner {
                 e.slot = slot;
                 e.restore_ms_total += restore_ms;
                 e.save_ms_total += save_ms;
+                // A later event upgrades an entry that first appeared
+                // without the full key form.
+                if e.key_full.is_none() {
+                    e.key_full = key_full;
+                }
             }
             None => {
                 if self.restore_counts.len() >= MAX_KV_KEYS
@@ -1331,6 +1350,7 @@ impl Inner {
                         last_ts: now,
                         backend,
                         slot,
+                        key_full,
                     },
                 );
             }
@@ -1648,8 +1668,19 @@ impl DashboardPlugin {
                 // file — the entry is excluded from every cleanup path):
                 // same 16-char prefix match as the live-slot merge.
                 let pinned = proxy.pinned_keys.iter().any(|p| p.starts_with(k.as_str()));
+                // Pin precheck: does the key's meta file still exist (the
+                // proxy's mirror of META_DIR, exact full-key match)? A row
+                // whose entry was already cleaned up (META_MAX LRU / chain
+                // depth) renders a DISABLED pin button instead of POSTing
+                // a pin that would 404 — the row stays pinnable again if
+                // the key is cached later.
+                let meta_exists = e
+                    .key_full
+                    .as_deref()
+                    .is_some_and(|kf| proxy.meta_keys.iter().any(|m| m == kf));
                 json!({
                     "key": k,
+                    "key_full": e.key_full,
                     "count": e.count,
                     "warm": e.warm,
                     "restore_ms": e.restore_ms_total,
@@ -1661,6 +1692,7 @@ impl DashboardPlugin {
                     "live_backend": live_backend,
                     "live_slot": live_slot,
                     "pinned": pinned,
+                    "meta_exists": meta_exists,
                 })
             })
             .collect();
@@ -1778,6 +1810,15 @@ tr:last-child td { border-bottom:none; }
 .bebtn.drain:hover { background:rgba(210,153,34,.15); border-color:var(--warn); }
 .bebtn.resume { color:var(--accent); }
 .bebtn.resume:hover { background:rgba(88,166,255,.15); border-color:var(--accent); }
+/* KV Cache tab: the per-row Pin / Unpin control button (POSTs the key's
+   full 64-hex form to the proxy's own /_control operator endpoint; see
+   `kvPin`). */
+.pinbtn { font:inherit; font-size:11px; font-weight:600; padding:2px 10px; border-radius:10px; cursor:pointer; border:1px solid var(--border); background:transparent; color:var(--accent); }
+.pinbtn:hover { background:rgba(88,166,255,.15); border-color:var(--accent); }
+.pinbtn.unpin { color:var(--warn); }
+.pinbtn.unpin:hover { background:rgba(210,153,34,.15); border-color:var(--warn); }
+.pinbtn:disabled { opacity:.45; cursor:not-allowed; }
+.pinbtn:disabled:hover { background:transparent; border-color:var(--border); }
 .slotgroups { display:flex; flex-direction:column; gap:10px; }
 .slotgroup { display:flex; align-items:center; gap:10px; }
 .slotlabel { flex:none; max-width:340px; font-size:11px; color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -1976,6 +2017,30 @@ function statsUrl(){
 async function beAction(i, act){
   const r = await fetch("/_control/backends/"+i+"/"+act, {method:"POST", cache:"no-store"});
   if(r.ok) poll();
+}
+// KV cache pin control: POST the row's full 64-hex key to the proxy's
+// own operator endpoint (`/_control/meta/pin|unpin` — the flag is
+// persisted in the key's meta file, survives proxy restarts, and excludes
+// the entry from every cleanup path); on success re-poll immediately so
+// the marker flips without waiting for the next tick. The normal path is
+// prechecked at render time (a row whose meta file was cleaned up shows a
+// DISABLED button, so this only runs while the entry exists); the error
+// handling below covers the race where cleanup lands between the poll and
+// the click (the server's message is surfaced in the alert) and any
+// network failure (no unhandled promise rejection).
+async function kvPin(key, pin){
+  const verb = pin ? "pin" : "unpin";
+  try {
+    const r = await fetch(pin ? "/_control/meta/pin" : "/_control/meta/unpin", {method:"POST", cache:"no-store", headers:{"Content-Type":"application/json"}, body:JSON.stringify({key:key})});
+    if(!r.ok){
+      let msg = verb + " failed: HTTP " + r.status;
+      try { const j = await r.json(); if(j && j.error) msg += " \u2014 " + j.error; } catch(e){}
+      alert(msg); return;
+    }
+    poll();
+  } catch(e){
+    alert(verb + " failed: " + e);
+  }
 }
 function fmtN(v){ return v==null ? "\u2013" : Math.round(v).toLocaleString(); }
 function fmtDur(v){ if(v==null) return "\u2013"; if(v<1) return Math.round(v*1000)+" ms"; if(v<120) return v.toFixed(1)+" s"; if(v<7200) return Math.floor(v/60)+" m "+Math.round(v%60)+" s"; return Math.floor(v/3600)+" h "+Math.floor((v%3600)/60)+" m"; }
@@ -2523,7 +2588,21 @@ function render(d){
       kv.forEach((r,i)=>{
         const created = r.created_ts!=null ? new Date(r.created_ts*1000).toLocaleString() : "\u2013";
         const last = r.last_ts!=null ? new Date(r.last_ts*1000).toLocaleString() : "\u2013";
-        kt += "<tr><td class=\"num\">"+(i+1)+"</td><td class=\"key\">"+esc(r.key)+"</td><td class=\"num\">"+(r.pinned?"\u2B50":"\u2013")+"</td><td class=\"num\">"+fmtN(r.count)+"</td><td class=\"num\">"+fmtN(r.warm||0)+"</td><td class=\"num\">"+fmtMs(r.restore_ms)+"</td><td class=\"num\">"+fmtMs(r.save_ms)+"</td><td>"+created+"</td><td>"+last+"</td><td class=\"num\">"+(r.backend==null?"\u2013":r.backend)+"</td><td class=\"num\">"+(r.slot==null?"\u2013":r.slot)+"</td><td class=\"num\">"+(r.live_backend==null?"\u2013":r.live_backend+" / "+r.live_slot)+"</td></tr>";
+        // pin column: an active Pin / Unpin button when the row carries
+        // the key's full form AND its meta file still exists (the
+        // `meta_exists` precheck — from the proxy's mirror of META_DIR;
+        // it POSTs the full key to the proxy's own /_control operator
+        // endpoint, see `kvPin`); a DISABLED button when the row carries
+        // the full form but the entry has already been cleaned up
+        // (clicking it would only 404 — the row becomes pinnable again
+        // if the key is cached later); a bare star marker when the row
+        // is pinned but carries no full form (no button to act with).
+        const pb = !r.key_full
+          ? (r.pinned?'\u2B50':'\u2013')
+          : !r.meta_exists
+          ? '<button type="button" class="pinbtn pin" disabled title="Meta file for this key was cleaned up (META_MAX LRU / chain depth) \u2014 nothing left to pin; the row becomes pinnable again if the key is cached again \u00b7 full key: '+r.key_full+'">Pin</button>'
+          : '<button type="button" class="pinbtn '+(r.pinned?"unpin":"pin")+'" title="'+(r.pinned?"Release the pin \u2014 the entry takes part in cleanup again (META_MAX LRU + chain depth) from the next cleanup round":"Pin the entry \u2014 exclude it from every cleanup path (META_MAX LRU + chain depth); the pin is persisted in its meta file and survives proxy restarts")+' \u00b7 full key: '+r.key_full+'" onclick="kvPin(\''+r.key_full+'\','+(r.pinned?0:1)+')">'+(r.pinned?'\u2B50 Unpin':'Pin')+'</button>';
+        kt += "<tr><td class=\"num\">"+(i+1)+"</td><td class=\"key\">"+esc(r.key)+"</td><td class=\"num\">"+pb+"</td><td class=\"num\">"+fmtN(r.count)+"</td><td class=\"num\">"+fmtN(r.warm||0)+"</td><td class=\"num\">"+fmtMs(r.restore_ms)+"</td><td class=\"num\">"+fmtMs(r.save_ms)+"</td><td>"+created+"</td><td>"+last+"</td><td class=\"num\">"+(r.backend==null?"\u2013":r.backend)+"</td><td class=\"num\">"+(r.slot==null?"\u2013":r.slot)+"</td><td class=\"num\">"+(r.live_backend==null?"\u2013":r.live_backend+" / "+r.live_slot)+"</td></tr>";
       });
       kt += "</table>";
       ksum.innerHTML = "<div class=\"kvsum\">"+kv.length+" distinct key(s)\u00b7 restored "+fmtN(totalRestores)+" (warm "+fmtN(totalWarm)+")\u00b7 restore API total "+fmtMs(totalRestoreMs)+"\u00b7 save API total "+fmtMs(totalSaveMs)+" \u2192 all time</div>"+kt;
@@ -2717,6 +2796,9 @@ mod tests {
                 slot: 1,
             }],
             pinned_keys: vec!["ab12cd34ef56ab78".into()],
+            // The meta mirror carries the test key in full (so the KV
+            // Cache tab row passes the pin precheck: `meta_exists` true).
+            meta_keys: vec!["ab12cd34ef56ab789a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d".into()],
         }
     }
 
@@ -3249,6 +3331,9 @@ mod tests {
         // the save-skip-rule similarity of that candidate (75% of r2's own
         // blocks — the metric SKIP_SAVE_SIMILARITY_TH compares against)
         r2.save_sim = Some(0.75);
+        // r2's record carries the key's full 64-hex form (r1's did not):
+        // the tally entry created by r1 is upgraded with it.
+        r2.key_full = Some("ab12cd34ef56ab789a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d".into());
         d.record_at(109.0, &r2).unwrap();
         let mut r3 = record(400);
         r3.ram_bytes = Some(120_000_000);
@@ -3289,6 +3374,25 @@ mod tests {
         // the operator pin (from ProxyStatus::pinned_keys) is merged in:
         // the test proxy pins this key (16-char prefix match)
         assert_eq!(kv0[0]["pinned"], true);
+        // the row carries the key's full 64-hex form (the 16-char `key`
+        // is its prefix) — the pin control POSTs it to
+        // /_control/meta/pin|unpin; r1 created the entry without it and
+        // r2's record upgraded it.
+        assert_eq!(
+            kv0[0]["key_full"],
+            "ab12cd34ef56ab789a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d"
+        );
+        assert!(
+            kv0[0]["key_full"]
+                .as_str()
+                .unwrap()
+                .starts_with(kv0[0]["key"].as_str().unwrap())
+        );
+        // the pin precheck (from ProxyStatus::meta_keys — the proxy's
+        // mirror of META_DIR): the test proxy's mirror carries the key
+        // in full, so the row's meta file still exists and the pin
+        // button renders active (exact full-key match).
+        assert_eq!(kv0[0]["meta_exists"], true);
         assert_eq!(v["counters"]["tokens"]["completion"], 150);
         assert_eq!(v["counters"]["avg_ttft_ms"], 120.0);
         // process resource metrics (the per-request deltas)
@@ -3439,6 +3543,11 @@ mod tests {
         // never completed a save)
         assert_eq!(kv[3]["save_ms"], 7.5);
         assert_eq!(kv[0]["save_ms"], 0.0);
+        // no record carried a full key form, so the rows carry none (the
+        // page shows no pin button for them)
+        for row in &kv {
+            assert!(row["key_full"].is_null());
+        }
         // The tally is lifetime (present regardless of `since`).
         assert_eq!(
             d.stats(&proxy(), None, BackendScope::All)["kv_cache"]
@@ -3454,6 +3563,7 @@ mod tests {
         for i in 0..MAX_KV_KEYS {
             e.touch_kv(
                 format!("key-{i}"),
+                None,
                 0,
                 None,
                 None,
@@ -3466,6 +3576,7 @@ mod tests {
         assert_eq!(e.restore_counts.len(), MAX_KV_KEYS);
         e.touch_kv(
             "key-0".to_string(),
+            None,
             5,
             Some(1),
             Some(2),
@@ -3494,6 +3605,7 @@ mod tests {
         assert_eq!(e.restore_counts.get("key-0").unwrap().created_ts, 0);
         e.touch_kv(
             "key-new".to_string(),
+            Some("key-new-full-0123456789abcdef".into()),
             9,
             Some(0),
             Some(4),
@@ -3508,11 +3620,20 @@ mod tests {
         assert_eq!(e.restore_counts.get("key-0").unwrap().count, 2);
         // a brand-new key records its creation time as the current `now`
         assert_eq!(e.restore_counts.get("key-new").unwrap().created_ts, 9);
+        // the new key's full form is remembered on the entry (the pin
+        // control POSTs it); the key-0 bump carried no full form and the
+        // entry keeps its (absent) one
+        assert_eq!(
+            e.restore_counts.get("key-new").unwrap().key_full.as_deref(),
+            Some("key-new-full-0123456789abcdef")
+        );
+        assert!(e.restore_counts.get("key-0").unwrap().key_full.is_none());
         // a key that only saved (never restored) enters the tally with a
         // restore count of 0 and its save total — and, at the cap, is
         // evicted first (the lowest count)
         e.touch_kv(
             "key-save-only".to_string(),
+            None,
             11,
             Some(2),
             Some(0),
@@ -3530,6 +3651,7 @@ mod tests {
         assert_eq!(e.restore_counts.len(), MAX_KV_KEYS);
         e.touch_kv(
             "key-new2".to_string(),
+            None,
             12,
             None,
             None,
@@ -3541,6 +3663,45 @@ mod tests {
         assert!(e.restore_counts.get("key-save-only").is_none());
         assert_eq!(e.restore_counts.get("key-new2").unwrap().count, 1);
         assert_eq!(e.restore_counts.len(), MAX_KV_KEYS);
+    }
+
+    #[test]
+    fn kv_cache_rows_precheck_pinability_against_the_meta_mirror() {
+        // The KV Cache tab's pin control is prechecked at render time:
+        // each row's `meta_exists` is true only when the proxy's META_DIR
+        // mirror (ProxyStatus::meta_keys) still carries the key's full
+        // form. A row whose entry was already cleaned up (META_MAX LRU /
+        // chain depth) renders a DISABLED button, so a click can never
+        // hit the 404 pin (the button fires no handler at all).
+        let d = DashboardPlugin::new(params(json!({ "max_recent": 0 }))).unwrap();
+        // kA and kB carry a full 64-hex form; kC never saw one.
+        let full_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let full_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        for (k, kf) in [("kA", Some(full_a)), ("kB", Some(full_b)), ("kC", None)] {
+            let mut r = record(200);
+            r.key = Some(k.to_string());
+            r.key_full = kf.map(|s| s.to_string());
+            d.record_now(&r).unwrap();
+        }
+        // The mirror keeps only kA's entry: kB's meta file was cleaned
+        // up, and kC has no full form to check at all.
+        let mut p = proxy();
+        p.meta_keys = vec![full_a.to_string()];
+        let v = d.stats(&p, Some(0), BackendScope::All);
+        let kv = v["kv_cache"].as_array().unwrap().to_vec();
+        assert_eq!(kv.len(), 3);
+        let row = |k: &str| kv.iter().find(|r| r["key"] == k).unwrap();
+        assert_eq!(row("kA")["meta_exists"], true); // pinnable
+        assert_eq!(row("kB")["meta_exists"], false); // already cleaned up
+        assert_eq!(row("kC")["meta_exists"], false); // no full form
+        // The page gates the button on the flag (a disabled button fires
+        // no handler) and styles the disabled state.
+        let page = d.html();
+        assert!(
+            page.contains("meta_exists"),
+            "precheck flag in the row render"
+        );
+        assert!(page.contains(".pinbtn:disabled"), "disabled pin style");
     }
 
     #[test]
@@ -3985,6 +4146,20 @@ mod tests {
         assert!(page.contains("badge b-warn\">DRAINED"));
         assert!(page.contains("beAction("));
         assert!(page.contains("/_control/backends/"));
+        // the KV Cache tab's per-row pin control: the Pin / Unpin button
+        // that POSTs the row's full key to the proxy's own /_control
+        // operator endpoints
+        assert!(page.contains("kvPin("));
+        assert!(page.contains("/_control/meta/pin"));
+        assert!(page.contains("/_control/meta/unpin"));
+        assert!(page.contains(".pinbtn"));
+        // the pin precheck: a row whose meta file was cleaned up renders
+        // a DISABLED button (the `meta_exists` flag — the disabled state
+        // is styled and fires no handler), and a failed pin surfaces the
+        // server's message in an alert instead of throwing
+        assert!(page.contains("meta_exists"), "pin precheck flag");
+        assert!(page.contains(".pinbtn:disabled"), "disabled pin style");
+        assert!(page.contains(" failed: HTTP "), "pin error alert");
         // inline favicon (prevents the browser's automatic /favicon.ico
         // request from surfacing as a 404 in the stats and request log)
         assert!(page.contains("<link rel=\"icon\" href=\"data:image/svg+xml"));

@@ -101,7 +101,8 @@
 //!   known XLF field names — W3C fields `datetime`, `cs-method`,
 //!   `cs-uri`, `c-ip`, `cs(User-Agent)`, `cs-bytes`, `cs-time`,
 //!   `sc-status`, `sc-bytes` plus lpcache pipeline fields `lpcache-model`,
-//!   `lpcache-stream`, `lpcache-key`, `lpcache-n-words`, `lpcache-is-big`,
+//!   `lpcache-stream`, `lpcache-key`, `lpcache-key-full`, `lpcache-n-words`,
+//!   `lpcache-is-big`,
 //!   `lpcache-backend`, `lpcache-slot`, `lpcache-restored`,
 //!   `lpcache-cache-hit`, `lpcache-coalesced`, `lpcache-reason` and
 //!   lpcache performance fields `lpcache-prompt-tokens`,

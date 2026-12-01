@@ -354,8 +354,9 @@ async fn control_meta_set_pin(
     let meta_dir = state.config.meta_dir.clone();
     let model_id = state.config.model_id.clone();
     let pin_key = key.clone();
-    let res = tokio::task::spawn_blocking(move || store.pin(&meta_dir, &model_id, &pin_key, pinned))
-        .await;
+    let res =
+        tokio::task::spawn_blocking(move || store.pin(&meta_dir, &model_id, &pin_key, pinned))
+            .await;
     match res {
         Ok(Ok(_)) => {
             tracing::info!("meta_{} key={}", if pinned { "pinned" } else { "unpinned" }, &key[..key.len().min(16)]);
@@ -363,7 +364,9 @@ async fn control_meta_set_pin(
         }
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => (
             StatusCode::NOT_FOUND,
-            axum::Json(json!({ "error": "no meta file for this key" })),
+            axum::Json(json!({
+                "error": "no meta file for this key — the entry has been cleaned up (META_MAX LRU / chain-depth eviction); pinning only works while its meta file exists"
+            })),
         )
             .into_response(),
         Ok(Err(e)) => (
@@ -512,6 +515,10 @@ pub(crate) fn capture_status(state: &AppState) -> ProxyStatus {
     // pin marker on their rows): pinned entries are excluded from every
     // cleanup path — see `hashing::Meta::pinned`.
     let pinned_keys = state.meta_store.pinned_keys();
+    // Every key the meta store mirrors (the dashboard's KV Cache tab
+    // prechecks pinability against it — a row whose key is absent has
+    // been cleaned up, so its pin button renders disabled).
+    let meta_keys = state.meta_store.keys();
     ProxyStatus {
         version: crate::config::VERSION.to_string(),
         uptime_secs: process_start().elapsed().as_secs_f64(),
@@ -531,6 +538,7 @@ pub(crate) fn capture_status(state: &AppState) -> ProxyStatus {
         slots,
         live_kv,
         pinned_keys,
+        meta_keys,
     }
 }
 
@@ -548,6 +556,10 @@ pub(crate) struct PipelineLog {
     pub stream: Option<bool>,
     /// `lpcache-key`: the first 16 hex chars of the cache key.
     pub key: Option<String>,
+    /// `lpcache-key-full`: the cache key in full (the 64-hex sha256 — the
+    /// full form of `lpcache-key`; the dashboard's KV Cache tab pin control
+    /// POSTs it to `/_control/meta/pin|unpin`).
+    pub key_full: Option<String>,
     /// `lpcache-n-words`.
     pub n_words: Option<usize>,
     /// `lpcache-is-big`.
@@ -824,6 +836,7 @@ impl Drop for PendingRequestLog {
             model: self.pl.model.clone(),
             stream: self.pl.stream,
             key: self.pl.key.clone(),
+            key_full: self.pl.key_full.clone(),
             n_words: self.pl.n_words,
             is_big: self.pl.is_big,
             backend: self.pl.backend,
@@ -1086,6 +1099,7 @@ async fn chat(State(state): State<AppState>, req: axum::http::Request<Body>) -> 
         model: Some(client_model.clone()),
         stream: Some(stream),
         key: Some(short16(&key)),
+        key_full: Some(key.clone()),
         n_words: Some(n_words),
         is_big: Some(is_big),
         // Shared performance state (request log); filled in as the backend
@@ -1671,8 +1685,13 @@ async fn run_pipeline(
                     // only when the backend save actually landed (a 500
                     // leaves the slot's `last_kv` untouched, like
                     // `save_after` does).
-                    let meta =
-                        hashing::meta_for(&key2, &prefix2, &blocks2, cfg.words_per_block, &model_id2);
+                    let meta = hashing::meta_for(
+                        &key2,
+                        &prefix2,
+                        &blocks2,
+                        cfg.words_per_block,
+                        &model_id2,
+                    );
                     if let Err(e) = hashing::write_meta_meta(&cfg.meta_dir, &meta) {
                         tracing::warn!("write_meta_exception key={}: {e}", short16(&key2));
                     } else {
