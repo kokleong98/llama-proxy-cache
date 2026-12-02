@@ -521,13 +521,90 @@ PLUGINS='[{"name":"dashboard","params":{"path":"/dashboard","refresh_ms":1000}}]
 ## 5. Point your client at the proxy
 
 Clients keep using the OpenAI chat-completions API — just change the base URL
-to the proxy:
+to the proxy (streaming example):
 
 ```bash
 curl http://127.0.0.1:8081/v1/chat/completions \
   -H 'content-type: application/json' \
   -d '{"model":"llama.cpp","stream":true,"messages":[{"role":"user","content":"Hello!"}]}'
 ```
+
+The same request in other languages (non-streaming):
+
+**Python**
+
+```python
+import requests
+r = requests.post("http://127.0.0.1:8081/v1/chat/completions",
+    json={"model": "llama.cpp", "messages": [{"role": "user", "content": "Hello!"}]},
+    timeout=300)
+print(r.json()["choices"][0]["message"]["content"])
+```
+
+**Node.js** (Node 18+)
+
+```js
+const r = await fetch("http://127.0.0.1:8081/v1/chat/completions", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ model: "llama.cpp", messages: [{ role: "user", content: "Hello!" }] }),
+});
+console.log((await r.json()).choices[0].message.content);
+```
+
+**JavaScript** (browser)
+
+```js
+const r = await fetch("http://127.0.0.1:8081/v1/chat/completions", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ model: "llama.cpp", messages: [{ role: "user", content: "Hello!" }] }),
+});
+console.log((await r.json()).choices[0].message.content);
+```
+
+**Java** (JDK 11+)
+
+```java
+var r = java.net.http.HttpClient.newHttpClient().send(
+    java.net.http.HttpRequest.newBuilder(
+        java.net.URI.create("http://127.0.0.1:8081/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .POST(java.net.http.HttpRequest.BodyPublishers.ofString(
+            "{\"model\":\"llama.cpp\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}]}"))
+        .build(),
+    java.net.http.HttpResponse.BodyHandlers.ofString());
+System.out.println(r.body());
+```
+
+**C#** (.NET 8+)
+
+```csharp
+using var http = new HttpClient { BaseAddress = new Uri("http://127.0.0.1:8081") };
+var r = await http.PostAsJsonAsync("/v1/chat/completions",
+    new { model = "llama.cpp", messages = new[] { new { role = "user", content = "Hello!" } } });
+Console.WriteLine(await r.Content.ReadAsStringAsync());
+```
+
+**Rust** (`reqwest`)
+
+```rust
+// deps: reqwest (json feature), serde_json, tokio
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let body = serde_json::json!({ "model": "llama.cpp",
+        "messages": [{ "role": "user", "content": "Hello!" }] });
+    let r: serde_json::Value = reqwest::Client::new()
+        .post("http://127.0.0.1:8081/v1/chat/completions")
+        .json(&body).send().await?.json().await?;
+    println!("{}", r["choices"][0]["message"]["content"]);
+    Ok(())
+}
+```
+
+For streaming, the operator endpoints (drain/resume, pin/unpin) and the
+dashboard in every language, see
+[API Specification §10](api-spec.md#10-client-examples).
 
 IDE example (OpenAI-compatible provider in Cline/Roo/Continue/etc.):
 
