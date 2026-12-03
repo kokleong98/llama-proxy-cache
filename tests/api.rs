@@ -4,7 +4,9 @@
 use axum::body::{Body, to_bytes};
 use lpcache::app::{AppState, router, startup_meta_cleanup};
 use lpcache::coalesce::SingleFlight;
-use lpcache::config::{BackendConf, Config, DEFAULT_STREAM_QUEUE_SIZE, RoutingPolicy};
+use lpcache::config::{
+    BackendConf, BackendRole, Config, DEFAULT_STREAM_QUEUE_SIZE, PdDecodeMode, RoutingPolicy,
+};
 use lpcache::meta_store::MetaStore;
 use lpcache::mock_backend::MockLlama;
 use lpcache::plugins::registry::PluginFactory;
@@ -152,6 +154,7 @@ async fn make_state_inner(
             slot_save_path: None,
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -194,6 +197,72 @@ async fn make_state_inner(
         meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td)
+}
+
+/// A state wired for PD disaggregation with two dedicated backends — a
+/// `role=prefill` backend and a `role=decode` backend (one slot each) — so a
+/// `disagg` handoff must transfer the KV across backends. PD is enabled with
+/// the given decode mode and a 1-token prefill.
+async fn make_state_pd(
+    n_slots: usize,
+    mode: PdDecodeMode,
+) -> (AppState, MockLlama, MockLlama, tempfile::TempDir) {
+    let prefill_mock = MockLlama::start(BACKEND_MODEL).await;
+    let decode_mock = MockLlama::start(BACKEND_MODEL).await;
+    let td = tempfile::tempdir().expect("tempdir");
+    let cfg = Config::new(
+        vec![
+            BackendConf {
+                url: prefill_mock.url(),
+                n_slots,
+                slot_save_path: None,
+                kv_cache: true,
+                model_id: None,
+                role: BackendRole::Prefill,
+            },
+            BackendConf {
+                url: decode_mock.url(),
+                n_slots,
+                slot_save_path: None,
+                kv_cache: true,
+                model_id: None,
+                role: BackendRole::Decode,
+            },
+        ],
+        100, // words per block
+        500, // big threshold words
+        0.6, // LCP threshold
+        td.path().to_path_buf(),
+        Duration::from_secs(30),
+        "llama.cpp".to_string(),
+        0,
+    )
+    .with_pd(true, mode, 0);
+    let prefill_client = Arc::new(
+        LlamaClient::new(&cfg.backends[0].url, cfg.request_timeout, None).expect("client"),
+    );
+    let decode_client = Arc::new(
+        LlamaClient::new(&cfg.backends[1].url, cfg.request_timeout, None).expect("client"),
+    );
+    let clients: Vec<Arc<dyn LlamaBackend>> = vec![
+        Arc::clone(&prefill_client) as Arc<dyn LlamaBackend>,
+        Arc::clone(&decode_client) as Arc<dyn LlamaBackend>,
+    ];
+    let sm = Arc::new(SlotManager::new(&cfg.backends, clients.clone()));
+    let (prefilter, result_store) = load_prefilter(&cfg);
+    let state = AppState {
+        config: Arc::new(cfg),
+        clients,
+        sm,
+        sf: Arc::new(SingleFlight::new()),
+        prefilter,
+        result_store,
+        request_log: None,
+        payload_log: None,
+        dashboard: None,
+        meta_store: Arc::new(MetaStore::new()),
+    };
+    (state, prefill_mock, decode_mock, td)
 }
 
 async fn make_app() -> (axum::Router, MockLlama, tempfile::TempDir) {
@@ -461,6 +530,65 @@ async fn second_big_request_restores_saved_cache() {
         calls.saves,
         vec![(0usize, kv_name(&key_a)), (1usize, kv_name(&key_b))]
     );
+}
+
+#[tokio::test]
+async fn pd_disagg_prefills_then_decodes_with_kv_transfer() {
+    let (state, prefill_mock, decode_mock, _td) = make_state_pd(1, PdDecodeMode::Disagg).await;
+    let app = router(state);
+    let content = words(600); // > 500 -> "big"
+    let body = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{ "role": "user", "content": content.clone() }]
+    });
+    let key = expected_key(&content);
+    let resp = app.oneshot(post_json(&body)).await.expect("resp");
+    assert_eq!(resp.status(), 200);
+    let v = read_body(resp).await;
+    assert_eq!(v["choices"][0]["message"]["content"], "mock reply");
+    // Prefill ran on the prefill backend and saved the KV there (and never
+    // restored — the prefill starts from a clean slot).
+    let pcalls = prefill_mock.state.calls.lock().await;
+    assert_eq!(pcalls.saves, vec![(0usize, kv_name(&key))]);
+    assert!(
+        pcalls.restores.is_empty(),
+        "prefill restores: {:?}",
+        pcalls.restores
+    );
+    // The prefill's chat was bounded to max_tokens=0 (the new default).
+    assert_eq!(pcalls.chat_bodies[0]["max_tokens"], json!(0));
+    // The decode backend restored that KV before decoding (the PD transfer),
+    // and the response came from it.
+    let dcalls = decode_mock.state.calls.lock().await;
+    assert_eq!(dcalls.restores, vec![(0usize, kv_name(&key))]);
+    assert!(!dcalls.chat_bodies.is_empty(), "decode never chatted");
+}
+
+#[tokio::test]
+async fn pd_fused_mode_matches_legacy_big_request() {
+    // `fused` mode must behave exactly like the legacy single big request:
+    // no PD pre-step, no KV transfer between backends, one save.
+    let (state, prefill_mock, decode_mock, _td) = make_state_pd(1, PdDecodeMode::Fused).await;
+    let app = router(state);
+    let content = words(600); // > 500 -> "big"
+    let body = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{ "role": "user", "content": content.clone() }]
+    });
+    let key = expected_key(&content);
+    let resp = app.oneshot(post_json(&body)).await.expect("resp");
+    assert_eq!(resp.status(), 200);
+    let _ = read_body(resp).await;
+    // Fused: one save, no restore, and it all lands on the (role-agnostic)
+    // first backend — the decode backend is never touched.
+    let pcalls = prefill_mock.state.calls.lock().await;
+    assert_eq!(pcalls.saves, vec![(0usize, kv_name(&key))]);
+    assert!(pcalls.restores.is_empty());
+    let dcalls = decode_mock.state.calls.lock().await;
+    assert!(dcalls.saves.is_empty());
+    assert!(dcalls.restores.is_empty());
 }
 
 #[tokio::test]
@@ -733,6 +861,7 @@ async fn dead_backend_traffic_fails_over_to_live_backend() {
                 slot_save_path: None,
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             },
             BackendConf {
                 url: "http://127.0.0.1:9".to_string(),
@@ -740,6 +869,7 @@ async fn dead_backend_traffic_fails_over_to_live_backend() {
                 slot_save_path: None,
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             },
         ],
         100,
@@ -826,6 +956,7 @@ async fn connection_failure_retries_on_other_backend() {
                 slot_save_path: None,
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             },
             BackendConf {
                 url: live.url(),
@@ -833,6 +964,7 @@ async fn connection_failure_retries_on_other_backend() {
                 slot_save_path: None,
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             },
         ],
         100,
@@ -902,6 +1034,7 @@ async fn probe_recovers_cooled_down_backend() {
                 slot_save_path: None,
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             },
             BackendConf {
                 url: live.url(),
@@ -909,6 +1042,7 @@ async fn probe_recovers_cooled_down_backend() {
                 slot_save_path: None,
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             },
         ],
         100,
@@ -999,6 +1133,7 @@ async fn failing_backend_slots_do_not_pin_all_traffic() {
                 slot_save_path: None,
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             },
             BackendConf {
                 url: mock1.url(),
@@ -1006,6 +1141,7 @@ async fn failing_backend_slots_do_not_pin_all_traffic() {
                 slot_save_path: None,
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             },
         ],
         100,
@@ -1081,6 +1217,7 @@ async fn prune_removes_oldest_meta_and_kv_files() {
             slot_save_path: Some(kv.path().to_string_lossy().into_owned()),
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -1173,6 +1310,7 @@ async fn startup_scan_removes_corrupt_meta_keeps_orphan_kv_by_default() {
             slot_save_path: Some(kv.path().to_string_lossy().into_owned()),
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100,
         500,
@@ -1227,6 +1365,7 @@ async fn startup_scan_with_cleanup_flag_removes_orphan_kv() {
             slot_save_path: Some(kv.path().to_string_lossy().into_owned()),
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100,
         500,
@@ -1268,6 +1407,7 @@ async fn kv_cache_disabled_backend_never_saves_or_restores() {
             slot_save_path: Some(kv.path().to_string_lossy().into_owned()),
             kv_cache: false,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -1346,6 +1486,7 @@ async fn kv_cache_disabled_backend_skips_stream_save() {
             slot_save_path: Some(kv.path().to_string_lossy().into_owned()),
             kv_cache: false,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -1445,6 +1586,7 @@ async fn kv_restore_prefers_kv_enabled_backend() {
                 slot_save_path: Some(kv0.path().to_string_lossy().into_owned()),
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             },
             BackendConf {
                 url: mock1.url(),
@@ -1452,6 +1594,7 @@ async fn kv_restore_prefers_kv_enabled_backend() {
                 slot_save_path: Some(kv1.path().to_string_lossy().into_owned()),
                 kv_cache: false,
                 model_id: None,
+                role: BackendRole::Both,
             },
         ],
         100, // words per block
@@ -1542,6 +1685,7 @@ async fn restore_works_after_prune_and_pruned_key_falls_back() {
             slot_save_path: Some(kv.path().to_string_lossy().into_owned()),
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -1691,6 +1835,7 @@ async fn key_affinity_avoids_redundant_restore() {
                 slot_save_path: Some(kv.path().to_string_lossy().into_owned()),
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             }],
             100, // words per block
             500, // big threshold words
@@ -1789,6 +1934,7 @@ async fn restore_touches_lru_timestamp_so_prune_keeps_hot_entry() {
             slot_save_path: Some(kv.path().to_string_lossy().into_owned()),
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -2398,6 +2544,7 @@ async fn make_state_result_cache(
             slot_save_path: None,
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -2564,6 +2711,7 @@ async fn make_state_result_cache_streaming(
             slot_save_path: None,
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -2694,6 +2842,7 @@ async fn make_state_result_cache_cache_control(
             slot_save_path: None,
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -2841,6 +2990,7 @@ async fn keyword_blocklist_rejects_before_result_cache_serves() {
             slot_save_path: None,
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100,
         500,
@@ -2921,6 +3071,7 @@ async fn make_state_with_save_dir(
             slot_save_path: Some(kv.to_string_lossy().into_owned()),
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -3058,6 +3209,7 @@ async fn restore_rejected_keeps_meta_when_save_dir_unvisible() {
             slot_save_path: Some("/nonexistent/lpcache-unvisible-dir".to_string()),
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -3138,6 +3290,7 @@ async fn make_state_request_log(
             slot_save_path: None,
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -3575,6 +3728,7 @@ async fn make_state_dashboard(
             slot_save_path: None,
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -4217,6 +4371,7 @@ async fn dashboard_coalesced_scopes_track_group_records() {
             slot_save_path: None,
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -4341,6 +4496,7 @@ async fn dashboard_routes_excluded_from_request_log_and_aggregates() {
             slot_save_path: None,
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -5188,6 +5344,7 @@ async fn make_state_payload_log() -> (AppState, MockLlama, tempfile::TempDir, st
             slot_save_path: None,
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }],
         100, // words per block
         500, // big threshold words
@@ -5364,6 +5521,7 @@ async fn make_state_multi_model() -> (
                 slot_save_path: Some(kv0.path().to_string_lossy().into_owned()),
                 kv_cache: true,
                 model_id: Some("m1".into()),
+                role: BackendRole::Both,
             },
             BackendConf {
                 url: mock1.url(),
@@ -5371,6 +5529,7 @@ async fn make_state_multi_model() -> (
                 slot_save_path: Some(kv1.path().to_string_lossy().into_owned()),
                 kv_cache: true,
                 model_id: Some("m2".into()),
+                role: BackendRole::Both,
             },
         ],
         100, // words per block
@@ -5636,6 +5795,7 @@ async fn make_two_backend_state() -> (
                 slot_save_path: None,
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             },
             BackendConf {
                 url: mock1.url(),
@@ -5643,6 +5803,7 @@ async fn make_two_backend_state() -> (
                 slot_save_path: None,
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             },
         ],
         100,

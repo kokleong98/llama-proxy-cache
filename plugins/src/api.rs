@@ -276,6 +276,21 @@ pub trait LlamaBackend: Send + Sync {
         body: &Value,
         slot_id: Option<usize>,
     ) -> Result<JsonChat, BackendError>;
+
+    /// PD prefill task (strategy A): a bounded `chat` call on `slot_id` that
+    /// computes the prompt KV, discarding the generated tokens. The
+    /// `max_tokens` bound (`PD_PREFILL_MAX_TOKENS`) is already applied to
+    /// `body` by the caller. This is the clean seam where a future native
+    /// prefill endpoint (strategy B) can be swapped in without touching the
+    /// pipeline; the default is a strategy-(A) bounded `chat`.
+    ///
+    /// `Ok(())` = the bounded chat completed (the prompt KV is now resident
+    /// in `slot_id`, ready to be saved); `Err` = the chat itself failed
+    /// (transport / non-2xx), which the pipeline treats as a KV-transfer
+    /// failure and falls back to the fused path.
+    async fn prefill_slot(&self, slot_id: usize, body: &Value) -> Result<(), BackendError> {
+        self.chat_json(body, Some(slot_id)).await.map(|_| ())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -415,6 +430,19 @@ pub struct RequestLogRecord {
     /// requests (`slot_timeout`, `backend_unreachable`, `provider_http_*`,
     /// `save_failed`, ...; missing = the request completed normally).
     pub reason: Option<String>,
+    /// `lpcache-prefill-slot`: the slot that ran the PD prefill task (missing
+    /// when the request was not served by PD disaggregation — for a fused or
+    /// `sticky` request the prefill ran on the decode slot, `lpcache-slot`).
+    pub prefill_slot: Option<usize>,
+    /// `lpcache-pd-mode`: how a big request was served — `pd` (prefill and
+    /// decode on separate slots), `sticky` (served in place by a
+    /// `role=both`/kv slot), or `fallback` (PD was requested but fell back to
+    /// the fused path). Missing for small requests and when PD is disabled.
+    pub pd_mode: Option<&'static str>,
+    /// `lpcache-kv-transfer-ms`: the duration in ms of the PD prefill's KV
+    /// save — the handoff of the prefill's KV cache that the decode slot
+    /// restores (missing when the request was not served by PD).
+    pub kv_transfer_ms: Option<f64>,
     // lpcache performance fields (backend-reported token counts and
     // timings; missing when the backend did not report them — failure
     // paths, or backends that predate the `timings` object).

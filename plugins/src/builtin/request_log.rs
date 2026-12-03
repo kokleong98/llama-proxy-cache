@@ -99,6 +99,9 @@ pub const DEFAULT_FIELDS: &[&str] = &[
     "lpcache-cache-hit",
     "lpcache-coalesced",
     "lpcache-reason",
+    "lpcache-prefill-slot",
+    "lpcache-pd-mode",
+    "lpcache-kv-transfer-ms",
     "lpcache-prompt-tokens",
     "lpcache-completion-tokens",
     "lpcache-cached-tokens",
@@ -192,6 +195,9 @@ fn field_value(record: &RequestLogRecord, field: &str) -> Option<String> {
         "lpcache-cache-hit" => record.cache_hit.map(|v| v.to_string()),
         "lpcache-coalesced" => record.coalesced.map(|v| v.to_string()),
         "lpcache-reason" => record.reason.clone(),
+        "lpcache-prefill-slot" => record.prefill_slot.map(|v| v.to_string()),
+        "lpcache-pd-mode" => record.pd_mode.map(|v| v.to_string()),
+        "lpcache-kv-transfer-ms" => record.kv_transfer_ms.map(format_ms),
         "lpcache-prompt-tokens" => record.prompt_tokens.map(|v| v.to_string()),
         "lpcache-completion-tokens" => record.completion_tokens.map(|v| v.to_string()),
         "lpcache-cached-tokens" => record.cached_tokens.map(|v| v.to_string()),
@@ -552,6 +558,9 @@ mod tests {
             cache_hit: Some(false),
             coalesced: Some("leader"),
             reason: None,
+            prefill_slot: Some(7),
+            pd_mode: Some("pd"),
+            kv_transfer_ms: Some(123.45),
             prompt_tokens: Some(2423),
             completion_tokens: Some(64),
             cached_tokens: Some(2422),
@@ -628,6 +637,10 @@ mod tests {
         assert_eq!(get("lpcache-save-sim"), "0.857");
         assert_eq!(get("lpcache-coalesced"), "leader");
         assert_eq!(get("lpcache-reason"), "-"); // None -> not available
+        // PD fields (deterministic mock values).
+        assert_eq!(get("lpcache-prefill-slot"), "7");
+        assert_eq!(get("lpcache-pd-mode"), "pd");
+        assert_eq!(get("lpcache-kv-transfer-ms"), "123.45");
         // performance fields (deterministic mock values).
         assert_eq!(get("lpcache-prompt-tokens"), "2423");
         assert_eq!(get("lpcache-completion-tokens"), "64");

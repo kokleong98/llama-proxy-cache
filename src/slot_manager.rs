@@ -20,7 +20,7 @@
 //!   between attempts
 
 use crate::config::{
-    BackendConf, DEFAULT_SAVE_RETRIES, DEFAULT_SAVE_RETRY_DELAY_MS, RoutingPolicy,
+    BackendConf, BackendRole, DEFAULT_SAVE_RETRIES, DEFAULT_SAVE_RETRY_DELAY_MS, RoutingPolicy,
 };
 use lpcache_plugins::{BackendError, LlamaBackend, RestoreOutcome};
 use std::sync::Arc;
@@ -58,6 +58,17 @@ impl std::fmt::Display for GSlot {
 /// Returned when a slot could not be acquired within `acquire_timeout`.
 #[derive(Debug)]
 pub struct AcquireTimeout;
+
+/// A PD-disaggregation task kind: which pool a slot is picked from (see
+/// [`SlotManager::acquire_pd`]). `Prefill` slots run the prefill task (a
+/// bounded chat that computes the prompt KV, then `action=save`); `Decode`
+/// slots run the decode task (`action=restore` of the handoff KV, then a
+/// chat that generates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdTask {
+    Prefill,
+    Decode,
+}
 
 /// A held slot. Dropping it (or calling `release`) frees the slot lock,
 /// i.e. it is the RAII equivalent of the Python lock returned by
@@ -147,6 +158,11 @@ pub struct SlotManager {
     /// save/restore (`BackendConf::kv_cache`). Restores are only ever
     /// attempted on slots of enabled backends.
     kv_enabled: Vec<bool>,
+    /// One entry per backend: the PD role (`BackendConf::role`). A `both`
+    /// backend joins both the prefill and decode pools; a `prefill`/`decode`
+    /// backend joins only its own pool. Only consulted when PD
+    /// disaggregation is enabled (the fused path ignores it).
+    backend_roles: Vec<BackendRole>,
     /// One entry per backend: the configured model id
     /// (`BackendConf::model_id`). All-or-nothing (config validation):
     /// when set on every backend, model-aware routing is enabled — a
@@ -192,6 +208,7 @@ impl SlotManager {
             .map(|_| AtomicBool::new(false))
             .collect();
         let kv_enabled: Vec<bool> = backends.iter().map(|b| b.kv_cache).collect();
+        let backend_roles: Vec<BackendRole> = backends.iter().map(|b| b.role).collect();
         let backend_models: Vec<Option<String>> =
             backends.iter().map(|b| b.model_id.clone()).collect();
         tracing::info!(
@@ -213,6 +230,7 @@ impl SlotManager {
             failure_streak,
             drained,
             kv_enabled,
+            backend_roles,
             backend_models,
             save_retries: DEFAULT_SAVE_RETRIES,
             save_retry_delay: Duration::from_millis(DEFAULT_SAVE_RETRY_DELAY_MS),
@@ -731,6 +749,80 @@ impl SlotManager {
         self.acquire_slot(g, restore, kv_model).await
     }
 
+    /// The PD role of backend `be` (`both` by default).
+    pub fn role(&self, be: usize) -> BackendRole {
+        self.backend_roles[be]
+    }
+
+    /// Whether backend `be` may run PD `task`: its role is in `task`'s pool
+    /// (`Prefill` ⇒ `prefill`/`both`, `Decode` ⇒ `decode`/`both`) *and* it is
+    /// kv-capable. The `kv_cache` flag is the hard gate: a `kv_cache: false`
+    /// backend is excluded from both pools entirely (it can never save/restore
+    /// the handoff KV).
+    fn pd_pool_ok(&self, task: PdTask, be: usize) -> bool {
+        let role = self.backend_roles[be];
+        let role_ok = match task {
+            PdTask::Prefill => matches!(role, BackendRole::Prefill | BackendRole::Both),
+            PdTask::Decode => matches!(role, BackendRole::Decode | BackendRole::Both),
+        };
+        role_ok && self.kv_enabled[be]
+    }
+
+    /// Whether any slot of `task`'s PD pool exists (role + kv-capable),
+    /// ignoring runtime state (drain/cooldown/occupancy). Used to decide
+    /// whether a PD handoff is even possible (else fall back to the fused
+    /// path).
+    pub fn pd_pool_nonempty(&self, task: PdTask) -> bool {
+        self.all.iter().any(|g| self.pd_pool_ok(task, g.be))
+    }
+
+    /// Whether any slot is `role=both` + kv-capable — the in-place (sticky)
+    /// fused-equivalence pool. When present, a `sticky` request is served by
+    /// the fused path (the `both` slot runs prefill and decode with no KV
+    /// transfer).
+    pub fn shared_pool_nonempty(&self) -> bool {
+        self.all
+            .iter()
+            .any(|g| self.backend_roles[g.be] == BackendRole::Both && self.kv_enabled[g.be])
+    }
+
+    /// Pick a slot from `task`'s PD pool (role + kv-capable + model-eligible)
+    /// using the same tier walk as the fused path. `None` when the pool is
+    /// empty or none of its members is eligible (drain/cooldown). The
+    /// key-affinity key-free tier honours `restore_key` (the prefill task
+    /// passes the LCP candidate, the decode task the request's own key).
+    fn pick_pd(&self, task: PdTask, restore_key: Option<&str>, kv_model: &str) -> Option<GSlot> {
+        let key_free =
+            restore_key.and_then(|k| (self.policy == RoutingPolicy::KeyAffinity).then_some(k));
+        self.pick_filtered(
+            |g| self.pd_pool_ok(task, g.be) && self.model_ok_for(g, kv_model),
+            key_free,
+        )
+        .map(|(g, _)| g)
+    }
+
+    /// Acquire a slot from `task`'s PD pool (waiting up to `acquire_timeout`)
+    /// and, when `restore_key` is given, restore that KV cache into the slot
+    /// first (the prefill task restores the LCP candidate; the decode task
+    /// restores the request's own key). Returns [`AcquireTimeout`] when no
+    /// slot of the pool is eligible (the caller falls back to the fused
+    /// path) or the permit wait times out.
+    pub async fn acquire_pd(
+        &self,
+        task: PdTask,
+        restore_key: Option<&str>,
+        kv_model: &str,
+    ) -> Result<SlotGuard, AcquireTimeout> {
+        let Some(g) = self.pick_pd(task, restore_key, kv_model) else {
+            tracing::error!(
+                "pd_acquire_no_eligible_slot task={:?} kv_model={kv_model}",
+                task
+            );
+            return Err(AcquireTimeout);
+        };
+        self.acquire_slot(g, restore_key, kv_model).await
+    }
+
     /// Wait for the picked slot's permit and optionally restore into it.
     async fn acquire_slot(
         &self,
@@ -1017,6 +1109,7 @@ mod tests {
                 slot_save_path: None,
                 kv_cache: !no_kv.contains(&i),
                 model_id: None,
+                role: BackendRole::Both,
             })
             .collect();
         let raw: Vec<Arc<TestClient>> = (0..n_backends).map(|_| TestClient::new()).collect();
@@ -1046,6 +1139,7 @@ mod tests {
                 slot_save_path: None,
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             })
             .collect();
         let raw: Vec<Arc<TestClient>> = (0..n_backends).map(|_| TestClient::new()).collect();
@@ -1058,6 +1152,33 @@ mod tests {
                 .with_save_retry(DEFAULT_SAVE_RETRIES, Duration::from_millis(1))
                 .with_routing_policy(policy),
         );
+        (sm, raw)
+    }
+
+    /// Like [`make`], but with explicit per-backend PD roles (`roles[i]`) and
+    /// KV flags (`no_kv[i]` disables KV save/restore on backend `i`).
+    fn make_roles(
+        roles: Vec<BackendRole>,
+        n_slots: usize,
+        no_kv: Vec<usize>,
+    ) -> (Arc<SlotManager>, Vec<Arc<TestClient>>) {
+        let n_backends = roles.len();
+        let backends: Vec<BackendConf> = (0..n_backends)
+            .map(|i| BackendConf {
+                url: format!("http://b{i}"),
+                n_slots,
+                slot_save_path: None,
+                kv_cache: !no_kv.contains(&i),
+                model_id: None,
+                role: roles[i],
+            })
+            .collect();
+        let raw: Vec<Arc<TestClient>> = (0..n_backends).map(|_| TestClient::new()).collect();
+        let clients: Vec<Arc<dyn LlamaBackend>> = raw
+            .iter()
+            .map(|c| Arc::clone(c) as Arc<dyn LlamaBackend>)
+            .collect();
+        let sm = Arc::new(SlotManager::new(&backends, clients));
         (sm, raw)
     }
 
@@ -1099,6 +1220,75 @@ mod tests {
         let g = sm.acquire(None, "m").await.unwrap();
         assert_eq!(g.slot, GSlot { be: 1, slot: 0 });
         sm.release(g);
+    }
+
+    #[tokio::test]
+    async fn pd_pools_are_role_filtered() {
+        // backend 0 = prefill, backend 1 = decode (one slot each).
+        let (sm, _) = make_roles(vec![BackendRole::Prefill, BackendRole::Decode], 1, vec![]);
+        // the prefill pool resolves to backend 0
+        let p = sm.acquire_pd(PdTask::Prefill, None, "m").await.unwrap();
+        assert_eq!(p.slot, GSlot { be: 0, slot: 0 });
+        sm.release(p);
+        // the decode pool resolves to backend 1
+        let d = sm.acquire_pd(PdTask::Decode, None, "m").await.unwrap();
+        assert_eq!(d.slot, GSlot { be: 1, slot: 0 });
+        sm.release(d);
+    }
+
+    #[tokio::test]
+    async fn pd_kv_disabled_backend_excluded_from_its_pool() {
+        // backend 0 = prefill but kv disabled; backend 1 = decode (kv on).
+        let (sm, _) = make_roles(vec![BackendRole::Prefill, BackendRole::Decode], 1, vec![0]);
+        // the prefill pool is empty (its only slot is kv-disabled)
+        assert!(!sm.pd_pool_nonempty(PdTask::Prefill));
+        assert!(sm.pd_pool_nonempty(PdTask::Decode));
+        // acquiring a prefill slot fails (nothing eligible)
+        assert!(sm.acquire_pd(PdTask::Prefill, None, "m").await.is_err());
+        // the decode slot is still reachable
+        let d = sm.acquire_pd(PdTask::Decode, None, "m").await.unwrap();
+        assert_eq!(d.slot, GSlot { be: 1, slot: 0 });
+        sm.release(d);
+    }
+
+    #[tokio::test]
+    async fn pd_pool_and_shared_nonempty_flags() {
+        // all-both: both pools and the shared pool are non-empty
+        let (sm, _) = make_roles(vec![BackendRole::Both, BackendRole::Both], 1, vec![]);
+        assert!(sm.pd_pool_nonempty(PdTask::Prefill));
+        assert!(sm.pd_pool_nonempty(PdTask::Decode));
+        assert!(sm.shared_pool_nonempty());
+        // prefill + decode (no `both`): shared pool empty, both pools non-empty
+        let (sm, _) = make_roles(vec![BackendRole::Prefill, BackendRole::Decode], 1, vec![]);
+        assert!(sm.pd_pool_nonempty(PdTask::Prefill));
+        assert!(sm.pd_pool_nonempty(PdTask::Decode));
+        assert!(!sm.shared_pool_nonempty());
+    }
+
+    #[tokio::test]
+    async fn pd_empty_pool_falls_open_to_fused_acquire() {
+        // prefill-only deployment: the decode pool is empty.
+        let (sm, _) = make_roles(vec![BackendRole::Prefill], 2, vec![]);
+        assert!(!sm.pd_pool_nonempty(PdTask::Decode));
+        assert!(sm.pd_pool_nonempty(PdTask::Prefill));
+        // a decode acquire fails fast (nothing eligible) ...
+        assert!(sm.acquire_pd(PdTask::Decode, None, "m").await.is_err());
+        // ... but the fused acquire still serves the (full) pool.
+        let g = sm.acquire(None, "m").await.unwrap();
+        assert_eq!(g.slot, GSlot { be: 0, slot: 0 });
+        sm.release(g);
+    }
+
+    #[tokio::test]
+    async fn pd_role_accessor_reports_each_backend() {
+        let (sm, _) = make_roles(
+            vec![BackendRole::Prefill, BackendRole::Both, BackendRole::Decode],
+            1,
+            vec![],
+        );
+        assert_eq!(sm.role(0), BackendRole::Prefill);
+        assert_eq!(sm.role(1), BackendRole::Both);
+        assert_eq!(sm.role(2), BackendRole::Decode);
     }
 
     /// Shared setup for the routing-policy tests: slot 0 runs "k" (older),
@@ -1496,6 +1686,7 @@ mod tests {
             slot_save_path: None,
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }];
         let client = TestClient::new();
         let clients: Vec<Arc<dyn LlamaBackend>> =
@@ -1537,6 +1728,7 @@ mod tests {
             slot_save_path: None,
             kv_cache: true,
             model_id: None,
+            role: BackendRole::Both,
         }];
         let client = TestClient::new();
         let clients: Vec<Arc<dyn LlamaBackend>> =
@@ -1603,6 +1795,7 @@ mod tests {
                 slot_save_path: None,
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             },
             BackendConf {
                 url: "http://b1".to_string(),
@@ -1610,6 +1803,7 @@ mod tests {
                 slot_save_path: None,
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             },
         ];
         let raw: Vec<Arc<TestClient>> = vec![TestClient::new(), TestClient::new()];
@@ -1827,6 +2021,7 @@ mod tests {
                 } else {
                     Some(models[i].to_string())
                 },
+                role: BackendRole::Both,
             })
             .collect();
         let raw: Vec<Arc<TestClient>> = (0..n_backends).map(|_| TestClient::new()).collect();

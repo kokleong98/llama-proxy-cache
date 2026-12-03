@@ -177,6 +177,16 @@ pub const DEFAULT_REQUEST_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// `REQUEST_LOG_KEEP` default: rotated generations retained (`0` keeps
 /// them all).
 pub const DEFAULT_REQUEST_LOG_KEEP: usize = 5;
+/// `PD_DISAGGREGATION` default: `false` — the fused single-slot pipeline
+/// (today's behaviour). When `true`, big requests may be split into a
+/// prefill task and a decode task routed to (possibly different) slots.
+pub const DEFAULT_PD_DISAGGREGATION: bool = false;
+/// `PD_PREFILL_MAX_TOKENS` default: the `max_tokens` bound of the
+/// prefill task's strategy-(A) bounded chat call (`0` = prompt-only
+/// intent). The value is passed through verbatim; llama-server clamps any
+/// below-1 bound to a single predicted token, so `0` and `1` are equivalent
+/// on today's (llama-server-only) backend.
+pub const DEFAULT_PD_PREFILL_MAX_TOKENS: usize = 0;
 
 /// Crate version from `Cargo.toml`, reported by `-V` / `--version` and
 /// logged at startup in the `app_start` line.
@@ -214,6 +224,79 @@ impl RoutingPolicy {
     }
 }
 
+/// The PD role of a backend (a lpcache-side routing tag, NOT a new backend
+/// type): which phase of a PD-disaggregated request the proxy may send to
+/// that backend. Omitted = `Both` (the default), so a stock setup is
+/// unchanged and the backend joins both the prefill and decode pools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendRole {
+    /// Prefill pool only: the backend only runs the prefill task (a bounded
+    /// `chat` call that computes the prompt KV, then `action=save`).
+    Prefill,
+    /// Decode pool only: the backend only runs the decode task
+    /// (`action=restore` of the handoff KV, then a `chat` that generates).
+    Decode,
+    /// Both pools: the backend may run either task; under `sticky` a `both`
+    /// slot that ran the prefill also runs the decode in place (no transfer).
+    #[default]
+    Both,
+}
+
+impl BackendRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackendRole::Prefill => "prefill",
+            BackendRole::Decode => "decode",
+            BackendRole::Both => "both",
+        }
+    }
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "prefill" => Some(BackendRole::Prefill),
+            "decode" => Some(BackendRole::Decode),
+            "both" => Some(BackendRole::Both),
+            _ => None,
+        }
+    }
+}
+
+/// The PD decode-placement mode (`PD_DECODE_MODE`): where the decode task
+/// runs relative to the prefill slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PdDecodeMode {
+    /// One slot, no split — the fused (single-slot) pipeline (today's
+    /// behaviour). Used when `PD_DISAGGREGATION` is off.
+    Fused,
+    /// Same-slot reuse: when a `role=both` slot is available the request is
+    /// served in place by the fused path (no KV transfer); otherwise it hands
+    /// off to a decode slot. The natural default when PD is enabled.
+    #[default]
+    Sticky,
+    /// Always hand off: the prefill slot is released and the decode always
+    /// runs on a separate decode slot (max prefill throughput / hardware
+    /// specialization).
+    Disagg,
+}
+
+impl PdDecodeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PdDecodeMode::Fused => "fused",
+            PdDecodeMode::Sticky => "sticky",
+            PdDecodeMode::Disagg => "disagg",
+        }
+    }
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "fused" => Some(PdDecodeMode::Fused),
+            "sticky" => Some(PdDecodeMode::Sticky),
+            "disagg" => Some(PdDecodeMode::Disagg),
+            _ => None,
+        }
+    }
+}
+
 /// One llama.cpp backend (an entry of the `BACKENDS` JSON array).
 #[derive(Debug, Clone, Deserialize)]
 pub struct BackendConf {
@@ -240,6 +323,12 @@ pub struct BackendConf {
     /// `{lowercase(model_id)}_{key}`.
     #[serde(default)]
     pub model_id: Option<String>,
+    /// PD role of this backend (see [`BackendRole`]). Omitted = `both` — the
+    /// default, so a stock setup is unchanged. A `role: decode` backend must
+    /// have `kv_cache: true` (it can never run a decode task without KV
+    /// save/restore); see [`Config::validate_backends`].
+    #[serde(default)]
+    pub role: BackendRole,
 }
 
 /// Whether `model_id` is considered set on a backend (present and not
@@ -369,6 +458,18 @@ pub struct Config {
     /// current working directory, the directory is created at startup).
     /// `None` = payload logging disabled (the default).
     pub request_payload_dir: Option<PathBuf>,
+    /// `PD_DISAGGREGATION`: when `true`, big requests may be split into a
+    /// prefill task and a decode task routed to (possibly different) slots
+    /// (see `docs/pd-disaggregation.md`). Off (the default) = the fused
+    /// single-slot pipeline (today's behaviour).
+    pub pd_disaggregation: bool,
+    /// `PD_DECODE_MODE`: how the decode task is placed relative to the
+    /// prefill slot (`fused` | `sticky` | `disagg`; default `sticky`).
+    pub pd_decode_mode: PdDecodeMode,
+    /// `PD_PREFILL_MAX_TOKENS`: the `max_tokens` bound of the prefill
+    /// task's strategy-(A) bounded chat call (default `0`; passed through
+    /// verbatim — llama-server clamps below-1 to one predicted token).
+    pub pd_prefill_max_tokens: usize,
 }
 
 /// Command-line options, one-to-one with the environment variables above.
@@ -445,6 +546,12 @@ pub struct Cli {
     /// Maps to `REQUEST_PAYLOAD_DIR` (the payload-log directory; unset =
     /// payload logging disabled).
     pub request_payload_dir: Option<String>,
+    /// Maps to `PD_DISAGGREGATION` (`true`/`false`, or `1`/`0`).
+    pub pd_disaggregation: Option<String>,
+    /// Maps to `PD_DECODE_MODE` (`fused` | `sticky` | `disagg`).
+    pub pd_decode_mode: Option<String>,
+    /// Maps to `PD_PREFILL_MAX_TOKENS` (the prefill task's `max_tokens`).
+    pub pd_prefill_max_tokens: Option<String>,
 }
 
 impl Config {
@@ -494,6 +601,9 @@ impl Config {
             request_log_keep: DEFAULT_REQUEST_LOG_KEEP,
             request_log_fields: Vec::new(),
             request_payload_dir: None,
+            pd_disaggregation: DEFAULT_PD_DISAGGREGATION,
+            pd_decode_mode: PdDecodeMode::default(),
+            pd_prefill_max_tokens: DEFAULT_PD_PREFILL_MAX_TOKENS,
         }
     }
 
@@ -528,6 +638,20 @@ impl Config {
     /// (`COALESCE_REQUESTS`).
     pub fn with_coalesce_requests(mut self, on: bool) -> Self {
         self.coalesce_requests = on;
+        self
+    }
+
+    /// Override the PD-disaggregation settings (`PD_DISAGGREGATION`,
+    /// `PD_DECODE_MODE`, `PD_PREFILL_MAX_TOKENS`).
+    pub fn with_pd(
+        mut self,
+        disaggregation: bool,
+        mode: PdDecodeMode,
+        prefill_max_tokens: usize,
+    ) -> Self {
+        self.pd_disaggregation = disaggregation;
+        self.pd_decode_mode = mode;
+        self.pd_prefill_max_tokens = prefill_max_tokens;
         self
     }
 
@@ -791,6 +915,37 @@ impl Config {
                 missing.join(", ")
             ));
         }
+        // PD role / kv_cache consistency (§5.1 of docs/pd-disaggregation.md):
+        // a `role: decode` backend must be kv-capable — it can never run a
+        // decode task without KV save/restore, so that combination is a
+        // startup error naming the offending entry (all-or-nothing, like
+        // model_id). A `both`/`prefill` backend with `kv_cache: false` is
+        // only a warning: it simply drops out of the PD pools and stays on
+        // the fused/fallback path (so existing `kv_cache: false` setups
+        // keep working).
+        for (i, b) in self.backends.iter().enumerate() {
+            if b.role == BackendRole::Decode && !b.kv_cache {
+                return Err(format!(
+                    "BACKENDS[{}] ({}) has role 'decode' but kv_cache=false — a decode backend requires kv_cache=true",
+                    i, b.url
+                ));
+            }
+            if !b.kv_cache && b.role != BackendRole::Decode {
+                tracing::warn!(
+                    "BACKENDS[{}] ({}) has role '{}' with kv_cache=false — it is excluded from the PD pools (fused/fallback only)",
+                    i,
+                    b.url,
+                    b.role.as_str()
+                );
+            }
+        }
+        // PD enabled but no KV-capable backend: every request will fall back
+        // to the fused path (harmless, but almost certainly a misconfig).
+        if self.pd_disaggregation && !self.backends.iter().any(|b| b.kv_cache) {
+            tracing::warn!(
+                "PD disaggregation enabled but no backend has kv_cache=true — every request will fall back to the fused path"
+            );
+        }
         Ok(())
     }
 
@@ -822,6 +977,7 @@ impl Config {
                     slot_save_path: None,
                     kv_cache: true,
                     model_id: None,
+                    role: BackendRole::Both,
                 }]
             }
         };
@@ -946,6 +1102,13 @@ impl Config {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
+            pd_disaggregation: env_bool(vars, "PD_DISAGGREGATION", DEFAULT_PD_DISAGGREGATION),
+            pd_decode_mode: env_pd_decode_mode(vars),
+            pd_prefill_max_tokens: env_int(
+                vars,
+                "PD_PREFILL_MAX_TOKENS",
+                DEFAULT_PD_PREFILL_MAX_TOKENS,
+            ),
         }
     }
 
@@ -1081,6 +1244,25 @@ fn env_routing_policy(vars: &HashMap<String, String>) -> RoutingPolicy {
     }
 }
 
+/// `PD_DECODE_MODE` from env vars; unset = the default mode. Unknown values
+/// log a warning and fall back to the default.
+fn env_pd_decode_mode(vars: &HashMap<String, String>) -> PdDecodeMode {
+    match vars.get("PD_DECODE_MODE") {
+        Some(v) => match PdDecodeMode::parse(v) {
+            Some(mode) => mode,
+            None => {
+                let default = PdDecodeMode::default();
+                tracing::warn!(
+                    "env PD_DECODE_MODE={v:?} is not a mode (fused, sticky, disagg), using {}",
+                    default.as_str()
+                );
+                default
+            }
+        },
+        None => PdDecodeMode::default(),
+    }
+}
+
 impl Cli {
     /// Parse the process command line (everything after the program name).
     pub fn from_args() -> Result<Self, String> {
@@ -1155,6 +1337,9 @@ impl Cli {
                 "--request-log-keep" => cli.request_log_keep = Some(value),
                 "--request-log-fields" => cli.request_log_fields = Some(value),
                 "--request-payload-dir" => cli.request_payload_dir = Some(value),
+                "--pd-disaggregation" => cli.pd_disaggregation = Some(value),
+                "--pd-decode-mode" => cli.pd_decode_mode = Some(value),
+                "--pd-prefill-max-tokens" => cli.pd_prefill_max_tokens = Some(value),
                 other => return Err(format!("unknown argument {other}")),
             }
         }
@@ -1205,6 +1390,9 @@ Options:
   --request-log-keep <N>        REQUEST_LOG_KEEP     rotated generations retained (default 5, 0 = keep all)
   --request-log-fields <LIST>   REQUEST_LOG_FIELDS   comma-separated ordered subset of XLF field names (default: all fields)
   --request-payload-dir <PATH>  REQUEST_PAYLOAD_DIR  write each chat request's raw payload to a unique file in this directory as it arrives (relative paths resolve against the CWD, created at startup; default: disabled)
+  --pd-disaggregation <BOOL>    PD_DISAGGREGATION    split big requests into prefill + decode tasks routed to (possibly different) slots (default false)
+  --pd-decode-mode <MODE>       PD_DECODE_MODE       decode placement: fused | sticky | disagg (default sticky)
+  --pd-prefill-max-tokens <N>   PD_PREFILL_MAX_TOKENS max_tokens bound of the prefill task's bounded chat call (default 0)
   -V, --version                 show version and exit
   -h, --help                    show this help and exit
 
@@ -1322,6 +1510,9 @@ Notes:
             ("REQUEST_LOG_KEEP", &self.request_log_keep),
             ("REQUEST_LOG_FIELDS", &self.request_log_fields),
             ("REQUEST_PAYLOAD_DIR", &self.request_payload_dir),
+            ("PD_DISAGGREGATION", &self.pd_disaggregation),
+            ("PD_DECODE_MODE", &self.pd_decode_mode),
+            ("PD_PREFILL_MAX_TOKENS", &self.pd_prefill_max_tokens),
         ];
         for (env_name, value) in opts {
             if let Some(v) = value {

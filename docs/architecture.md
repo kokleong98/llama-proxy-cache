@@ -641,6 +641,9 @@ dedicated tests, cross-referenced in the catalog.
   llama-server flags, precedence & gotchas, runtime backend control
 - [PLUGINS.md](../PLUGINS.md) — plugin API, built-ins, custom-plugin how-to,
   configuration recipes, live validation notes
+- [docs/pd-disaggregation.md](pd-disaggregation.md) — proposed design for
+  splitting prefill and decode into two independently-routable tasks (PD
+  disaggregation)
 - [docs/setup-guide.md](setup-guide.md) — end-to-end setup (llama-server
   flags, systemd, verification, troubleshooting)
 - [docs/configurator-guide.md](configurator-guide.md) — the
