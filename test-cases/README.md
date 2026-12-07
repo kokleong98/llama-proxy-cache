@@ -8,7 +8,7 @@ documents every test with its exact runnable filter, sync/async kind and
 source line, plus the module's fixtures/helpers, how to run just that
 module, and a coverage map of the surface it exercises.
 
-**Total: 311 test cases** — 127 lpcache unit + 84 lpcache-plugins
+**Total: 318 test cases** — 134 lpcache unit + 84 lpcache-plugins
 unit + 85 API integration + 15 client integration.
 
 | # | Suite | Location | Tests | Kinds |
@@ -18,15 +18,16 @@ unit + 85 API integration + 15 client integration.
 | 3 | [Hashing, meta files, pruning](03-hashing.md) | `src/hashing.rs` | 33 | 33 sync |
 | 4 | [Request coalescing (`SingleFlight`)](04-coalescing.md) | `src/coalesce.rs` | 5 | 3 sync + 2 async |
 | 5 | [llama backend client plugin](05-llama-backend-plugin.md) | `plugins/src/builtin/llama.rs` | 5 | 4 sync + 1 async |
-| 6 | [Slot management (selection, locks, breaker, drain)](06-slot-management.md) | `src/slot_manager.rs` | 44 | 44 async |
+| 6 | [Slot management (selection, locks, breaker, drain)](06-slot-management.md) | `src/slot_manager.rs` | 47 | 47 async |
 | 7 | [API end-to-end (proxy ↔ mock llama.cpp)](07-api-e2e.md) | `tests/api.rs` | 85 | 85 async |
 | 8 | [Backend client — HTTP behavior](08-backend-client.md) | `tests/client.rs` | 15 | 15 async |
 | 9 | [Result cache plugin](09-result-cache-plugin.md) | `plugins/src/builtin/result_cache.rs` | 23 | 12 sync + 11 async |
 | 10 | [Plugin registry (specs, loading, chaining)](10-plugin-registry.md) | `plugins/src/registry.rs` | 11 | 11 sync |
 | 11 | [Request log plugin (W3C-XLF format, rotation)](11-request-log-plugin.md) | `plugins/src/builtin/request_log.rs` | 14 | 14 sync |
 | 12 | [Qwen guard prefilter (Qwen3Guard-Gen safety check)](12-qwen-guard-plugin.md) | `plugins/src/builtin/qwen_guard.rs` | 17 | 8 sync + 9 async |
+| 13 | [KV file lock (per-basename save/restore serialization)](13-kv-file-lock.md) | `src/kv_file_lock.rs` | 4 | 4 async |
 
-The module pages catalog 311 of the 396 tests; the remaining 85 (the
+The module pages catalog 318 of the 410 tests; the remaining 92 (the
 `kv_cleanup` chain-eviction + periodic-cleanup, `meta_store`
 in-memory-mirror and `procsample` /proc-parsing lpcache unit tests, the
 `dashboard` and `payload_log` plugin unit tests — none with a dedicated

@@ -621,6 +621,16 @@ pub struct BackendStatus {
     /// `None` when model routing is disabled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
+    /// The backend's PD role (`prefill` | `decode` | `both`; `both` is the
+    /// default) — which phase of a PD-disaggregated request the proxy may
+    /// send to it (see the `lpcache` crate's `config::BackendRole`).
+    pub role: String,
+    /// Whether this backend supports KV cache save/restore. The hard gate
+    /// for PD pool membership: a `false` backend is excluded from both the
+    /// prefill and decode pools entirely (fused/fallback path only); with
+    /// `true`, pool membership is `role ∈ {prefill, both}` for the prefill
+    /// pool and `role ∈ {decode, both}` for the decode pool.
+    pub kv_cache: bool,
 }
 
 /// One "live KV" tag from the proxy's in-memory meta mirror (see the

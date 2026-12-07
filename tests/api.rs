@@ -1277,7 +1277,7 @@ async fn prune_removes_oldest_meta_and_kv_files() {
     );
     // the two newer entries survive in both places
     for key in &keys[1..] {
-        assert!(td.path().join(meta_name(&key)).exists());
+        assert!(td.path().join(meta_name(key)).exists());
         assert!(kv.path().join(kv_name(key)).exists());
     }
 }
@@ -1325,7 +1325,7 @@ async fn startup_scan_removes_corrupt_meta_keeps_orphan_kv_by_default() {
     // corrupt metas gone, the good one (and its KV files) intact
     assert!(!td.path().join(format!("{corrupt}.meta.json")).exists());
     assert!(!td.path().join(format!("{other}.meta.json")).exists());
-    assert!(td.path().join(meta_name(&good)).exists());
+    assert!(td.path().join(meta_name(good)).exists());
     // orphan KV files left in place (flag unset)
     assert!(
         kv.path()
@@ -1389,7 +1389,7 @@ async fn startup_scan_with_cleanup_flag_removes_orphan_kv() {
     assert!(!kv.path().join(corrupt).exists());
     assert!(!kv.path().join(format!("{BACKEND_MODEL}_{other}")).exists());
     // healthy entry untouched
-    assert!(td.path().join(meta_name(&good)).exists());
+    assert!(td.path().join(meta_name(good)).exists());
     assert!(kv.path().join(format!("{BACKEND_MODEL}_{good}")).exists());
 }
 
@@ -3801,6 +3801,10 @@ async fn dashboard_page_and_stats_reachable() {
     assert_eq!(p["backends"][0]["n_slots"], 2);
     assert_eq!(p["backends"][0]["down"], false);
     assert_eq!(p["backends"][0]["busy_slots"], 0);
+    // The PD role + KV gate ride along (the backends tab shows the role
+    // and the PD pool membership it implies).
+    assert_eq!(p["backends"][0]["role"], "both");
+    assert_eq!(p["backends"][0]["kv_cache"], true);
     assert_eq!(p["slots"][0]["be"], 0);
     assert_eq!(p["slots"][0]["slot"], 0);
     assert_eq!(p["slots"][0]["busy"], false);

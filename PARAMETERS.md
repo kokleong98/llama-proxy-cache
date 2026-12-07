@@ -274,9 +274,12 @@ not additive and keeps the max alone). A bar/line toggle in the filter bar
 re-renders every chart in the chosen style. Beyond the General tab (KPI
 cards + the throughput/resource chart panels) the page has four more tabs:
 **Backends** (per-backend state, cooldown, failure streak, busy/total
-slots, the backend's `model_id` when model-aware routing is on, and the
-per-row **Drain**/**Resume** buttons that call the proxy's `/_control`
-endpoints — see §4), **Slots** (the slot-occupancy grid), **Recent
+slots, the backend's `model_id` when model-aware routing is on, the
+backend's PD `role` and the PD pool membership it implies — a
+`kv_cache: false` backend is excluded from both pools, fused/fallback
+path only — and the per-row **Drain**/**Resume** buttons that call the
+proxy's `/_control` endpoints — see §4), **Slots** (the slot-occupancy
+grid), **Recent
 requests** (one row per finished request; the *restore* column shows the
 best restore candidate's LCP ratio and the candidate key when it differs
 from the request's own key, and *restore ms* / *save ms* are the

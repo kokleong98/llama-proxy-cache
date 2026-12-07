@@ -492,6 +492,12 @@ pub(crate) fn capture_status(state: &AppState) -> ProxyStatus {
                 failure_streak: br.failure_streak,
                 drained: br.drained,
                 model_id: b.model_id.clone(),
+                // PD role + the KV gate: the dashboard's backends tab
+                // shows the role and the PD pool membership it implies
+                // (a `kv_cache: false` backend is excluded from both
+                // pools — fused/fallback only).
+                role: b.role.as_str().to_string(),
+                kv_cache: b.kv_cache,
             }
         })
         .collect();

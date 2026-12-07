@@ -457,7 +457,7 @@ With `?since`, the range-scoped aggregates are served under `range.*`
 | `in_flight` | int | Slots held by in-flight requests |
 | `total_slots` | int | Total slots across all backends |
 | `active_groups` | int | Active coalesced groups |
-| `backends` | array | One per backend: `url`, `n_slots`, `busy_slots`, `down`, `cooldown_secs`, `failure_streak`, `drained`, `model_id` (present only with model routing) |
+| `backends` | array | One per backend: `url`, `n_slots`, `busy_slots`, `down`, `cooldown_secs`, `failure_streak`, `drained`, `model_id` (present only with model routing), `role` (PD role: `prefill` \| `decode` \| `both`), `kv_cache` (KV save/restore support — the PD pool gate) |
 | `slots` | array | One per slot: `be`, `slot`, `busy`, `last_used_secs` |
 | `live_kv` | array | Per-slot "live KV key" tags: `key` (full 64-hex), `backend`, `slot` |
 | `pinned_keys` | array | Operator-pinned KV keys (full 64-hex, sorted) |

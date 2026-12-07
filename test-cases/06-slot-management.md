@@ -1,9 +1,9 @@
-# 6. Slot management — `src/slot_manager.rs` (44)
+# 6. Slot management — `src/slot_manager.rs` (47)
 
 [← Suite index](README.md)
 
 Part of the [lpcache regression test cases](README.md): every entry maps
-1:1 to a test function; the full suite (396 tests) runs with
+1:1 to a test function; the full suite (410 tests) runs with
 `cargo test --workspace`.
 
 In-memory `TestClient` backends; verifies selection (incl. the
@@ -11,20 +11,22 @@ In-memory `TestClient` backends; verifies selection (incl. the
 save/restore semantics, per-slot last-KV tracking (a restore is skipped
 when the slot already runs the requested key), the backend circuit breaker,
 the runtime drain control (drain/resume), the per-backend `kv_cache`
-flag and model-aware routing (per-backend `model_id`).
+flag and model-aware routing (per-backend `model_id`), and the per-basename
+KV file lock that serializes same-key save/restore wire calls across
+backends (the PD-disaggregation crash regression).
 
 ## Module overview
 
-- **Target:** `lpcache` library — the `mod tests` at the bottom of [`src/slot_manager.rs`](../src/slot_manager.rs); 44 tests, all async (`#[tokio::test]`).
+- **Target:** `lpcache` library — the `mod tests` at the bottom of [`src/slot_manager.rs`](../src/slot_manager.rs); 47 tests, all async (`#[tokio::test]`).
 - **Fixtures & helpers:**
-  - `TestClient` — an in-memory `LlamaBackend` that records every `save_slot`/`restore_slot` call and is steered with `save_mode` (Ok(true) / Ok(false) / Err), `save_fail_first_n` (N transient failures) and `restore_ok`.
-  - `make(n_backends, n_slots)` builds a `SlotManager` over `TestClient`s with the production-default retry count but a 1 ms retry delay, so retry-driven tests stay fast; `make_kv(n_backends, n_slots, kv_disabled)` is the same with per-backend `kv_cache` flags; `make_policy(n_backends, n_slots, policy)` is the same with an explicit `SLOT_ROUTING_POLICY`; `make_models(n_backends, n_slots, model_ids)` is the same with per-backend `model_id`s (model-aware routing).
-- **Surface under test:** `SlotManager::acquire` (free-first → LRU ordering, per-slot `Semaphore(1)` locking, acquire timeout, restore gating incl. the per-backend `kv_cache` flag and the per-backend `model_id` filter, idle-aware pick, the `SLOT_ROUTING_POLICY` routing policy (`lru` vs `key_affinity` — the latter adds a key-free tier: an idle slot already running the requested key is picked before the free/LRU tiers), circuit-breaker skipping, fail-open), per-slot last-KV tracking (restore skipped when the slot already runs the key; tracking updated by successful restores/saves and cleared by failed restores), `save_after` (mark-used semantics incl. 500 vs other errors, auto-retry, model-prefixed filenames), `report_failure`/`report_success` (escalating backoff), `probe_down_backends`, `acquire_excluding`, and the runtime drain control (`drain`/`resume`: unconditional exclusion — even the all-down fail-open path — no-op success/probe handling, probe-based re-join).
+  - `TestClient` — an in-memory `LlamaBackend` that records every `save_slot`/`restore_slot` call and is steered with `save_mode` (Ok(true) / Ok(false) / Err), `save_fail_first_n` (N transient failures) and `restore_ok`. A shared `CallTracker` (in-flight / peak wire-call counter) and an artificial per-call `delay` make concurrent-call overlap observable (the KV file-lock tests).
+  - `make(n_backends, n_slots)` builds a `SlotManager` over `TestClient`s with the production-default retry count but a 1 ms retry delay, so retry-driven tests stay fast; `make_kv(n_backends, n_slots, kv_disabled)` is the same with per-backend `kv_cache` flags; `make_policy(n_backends, n_slots, policy)` is the same with an explicit `SLOT_ROUTING_POLICY`; `make_models(n_backends, n_slots, model_ids)` is the same with per-backend `model_id`s (model-aware routing); `make_tracked_pair(delay)` builds a 2-backend / 1-slot `SlotManager` whose two `TestClient`s share one `CallTracker` and sleep `delay` per wire call — the PD shape in which a concurrent same-key save/restore aborts a backend.
+- **Surface under test:** `SlotManager::acquire` (free-first → LRU ordering, per-slot `Semaphore(1)` locking, acquire timeout, restore gating incl. the per-backend `kv_cache` flag and the per-backend `model_id` filter, idle-aware pick, the `SLOT_ROUTING_POLICY` routing policy (`lru` vs `key_affinity` — the latter adds a key-free tier: an idle slot already running the requested key is picked before the free/LRU tiers), circuit-breaker skipping, fail-open), per-slot last-KV tracking (restore skipped when the slot already runs the key; tracking updated by successful restores/saves and cleared by failed restores), `save_after` (mark-used semantics incl. 500 vs other errors, auto-retry, model-prefixed filenames), `report_failure`/`report_success` (escalating backoff), `probe_down_backends`, `acquire_excluding`, and the runtime drain control (`drain`/`resume`: unconditional exclusion — even the all-down fail-open path — no-op success/probe handling, probe-based re-join), and the per-basename KV file lock (the `save_after` and restore wire calls for the same `{model}_{key}` basename never overlap across backends, while different basenames run in parallel).
 
 ## How to run
 
 ```sh
-cargo test --lib slot_manager::tests                                       # all 44 slot manager tests
+cargo test --lib slot_manager::tests                                       # all 47 slot manager tests
 cargo test --lib slot_manager::tests::free_slot_picked_first_in_order      # one test, exact path
 ```
 
@@ -77,6 +79,9 @@ into `cargo test` as shown above.
 | 42 | `slot_manager::tests::model_routing_excluding_respects_model` | async | [L1903](../src/slot_manager.rs#L1903) | `acquire_excluding` with the model filter | excluding backend 1 → `m1` lands on backend 0; excluding the only backend serving the model → errors fast |
 | 43 | `slot_manager::tests::model_routing_save_filename_prefix` | async | [L1916](../src/slot_manager.rs#L1916) | `save_after` under the model filter | the save is issued with the model-prefixed filename (`my-model_k1`) on the matching backend only |
 | 44 | `slot_manager::tests::no_model_ids_every_backend_eligible` | async | [L1931](../src/slot_manager.rs#L1931) | legacy mode (no `model_id` fields) | the model argument is only a filename prefix: every backend stays eligible and restore/save use it as the prefix (`whatever_k1`) |
+| 45 | `slot_manager::tests::save_after_same_key_serialized_across_backends` | async | [L2273](../src/slot_manager.rs#L2273) | two concurrent `save_after`s of the **same key** on two backends (shared `CallTracker`, 40 ms mock calls) | peak in-flight is 1 — the per-basename lock serializes them; both saves land under `m_k1` |
+| 46 | `slot_manager::tests::restore_and_save_same_key_never_overlap` | async | [L2296](../src/slot_manager.rs#L2296) | the PD crash pair: backend 0 saves `k1` while backend 1 restores `k1` (the save is awaited until genuinely in flight) | peak in-flight is 1; the restore returns `Restored` |
+| 47 | `slot_manager::tests::saves_of_different_keys_run_in_parallel` | async | [L2328](../src/slot_manager.rs#L2328) | two concurrent saves of **different** keys on two backends | peak in-flight is 2 — the lock is per basename, not global |
 
 ## Coverage map — surface → tests
 
@@ -94,3 +99,4 @@ into `cargo test` as shown above.
 | Runtime drain control | `drained_backend_is_skipped_while_others_available`, `drain_never_fail_opens`, `all_drained_acquire_fails_fast`, `report_success_on_drained_backend_keeps_drain`, `probe_round_skips_drained_backend`, `resume_rejoins_when_healthy`, `resume_waits_for_probe_when_unhealthy` |
 | Retry on another backend | `acquire_excluding_picks_other_backend`, `acquire_excluding_respects_kv_flag` |
 | Model-aware routing (per-backend `model_id`) | `model_routing_picks_only_matching_backend`, `model_routing_unknown_model_has_no_eligible_slot`, `model_routing_restore_lands_on_matching_backend`, `model_routing_down_matching_backend_fails`, `model_routing_excluding_respects_model`, `model_routing_save_filename_prefix`, `no_model_ids_every_backend_eligible` |
+| Per-basename KV file lock (save/restore serialization) | `save_after_same_key_serialized_across_backends`, `restore_and_save_same_key_never_overlap`, `saves_of_different_keys_run_in_parallel` |

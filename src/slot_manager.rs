@@ -18,10 +18,14 @@
 //!   failed save (backend 500 or network/other error) is retried up to
 //!   `SAVE_RETRIES` times, waiting `SAVE_RETRY_DELAY_MS` milliseconds
 //!   between attempts
+//! - every restore/save wire call holds a per-basename lock
+//!   ([`crate::kv_file_lock`]): backends sharing a save dir must never
+//!   touch the same KV file concurrently (llama.cpp saves non-atomically)
 
 use crate::config::{
     BackendConf, BackendRole, DEFAULT_SAVE_RETRIES, DEFAULT_SAVE_RETRY_DELAY_MS, RoutingPolicy,
 };
+use crate::kv_file_lock::KvFileLocks;
 use lpcache_plugins::{BackendError, LlamaBackend, RestoreOutcome};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -179,6 +183,14 @@ pub struct SlotManager {
     /// `SLOT_ROUTING_POLICY`: how slots are picked for a request (default
     /// `KeyAffinity`, which adds the key-free tier before free/LRU).
     policy: RoutingPolicy,
+    /// Per-basename serialization of KV file mutations: every
+    /// `action=save` / `action=restore` wire call for a given KV filename
+    /// holds this basename's lock (see [`crate::kv_file_lock`]). llama.cpp
+    /// rewrites state files non-atomically, so backends sharing a save dir
+    /// must never touch the same file concurrently. The lock is always the
+    /// inner (leaf) lock — the slot permit is held before it, and nothing
+    /// else is acquired under it — so it cannot deadlock.
+    kv_file_locks: Arc<KvFileLocks>,
 }
 
 impl SlotManager {
@@ -235,6 +247,7 @@ impl SlotManager {
             save_retries: DEFAULT_SAVE_RETRIES,
             save_retry_delay: Duration::from_millis(DEFAULT_SAVE_RETRY_DELAY_MS),
             policy: RoutingPolicy::default(),
+            kv_file_locks: Arc::new(KvFileLocks::new()),
         }
     }
 
@@ -866,12 +879,20 @@ impl SlotManager {
                 guard.restored = Some(RestoreOutcome::Restored);
             } else {
                 guard.restore_call = true;
-                let t0 = std::time::Instant::now();
                 // KV filename: `{lowercase(model_id)}_{key}` (the model
                 // prefix keeps different models' caches apart in the
                 // backend's --slot-save-path dir).
                 let basename = crate::hashing::kv_basename(kv_model, key);
+                // Serialize KV file access across backends: llama.cpp saves
+                // state files non-atomically, so a concurrent save/restore
+                // of the same file on another backend aborts the reader
+                // (see [`crate::kv_file_lock`]). Held across the wire call
+                // only; the slot permit is already held, keeping the
+                // per-key lock the inner (leaf) lock.
+                let _file_lock = self.kv_file_locks.lock(&basename).await;
+                let t0 = std::time::Instant::now();
                 let outcome = self.clients[g.be].restore_slot(g.slot, &basename).await;
+                drop(_file_lock);
                 guard.restore_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
                 tracing::info!(
                     "restore_before_chat g={g} key={} ok={} restore_ms={}",
@@ -911,6 +932,10 @@ impl SlotManager {
     /// into this slot is then skipped); a failed save leaves the tracking
     /// untouched (the slot's KV is unchanged by a save attempt).
     ///
+    /// The whole sequence — every attempt plus the retry waits — holds the
+    /// basename's KV file lock (see [`crate::kv_file_lock`]), so no other
+    /// backend's save or restore of the same KV file ever overlaps.
+    ///
     /// `kv_model` is the lowercase model id the KV cache is addressed by:
     /// the backend is asked to save under `{kv_model}_{key}` (see
     /// [`crate::hashing::kv_basename`]).
@@ -922,6 +947,12 @@ impl SlotManager {
     ) -> Result<SaveOutcome, BackendError> {
         let t0 = std::time::Instant::now();
         let basename = crate::hashing::kv_basename(kv_model, key);
+        // Serialize KV file access across backends (see
+        // [`crate::kv_file_lock`]). Held across the whole retry sequence — a
+        // failed attempt may leave a partially written file that a concurrent
+        // same-key restore must not read — and dropped before the tracking
+        // updates below.
+        let _file_lock = self.kv_file_locks.lock(&basename).await;
         let mut last = self.clients[g.be].save_slot(g.slot, &basename).await;
         let mut call_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let mut attempt = 0;
@@ -943,6 +974,7 @@ impl SlotManager {
             last = self.clients[g.be].save_slot(g.slot, &basename).await;
             call_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
+        drop(_file_lock);
         match last {
             Ok(true) => {
                 self.last_used[self.idx(g)].store(now_nanos(), Ordering::SeqCst);
@@ -1015,10 +1047,23 @@ mod tests {
         /// true = `get_model_id` answers (the backend is healthy for probe
         /// purposes), false = "unknown" (down).
         models_up: Arc<AtomicBool>,
+        /// Shared in-flight wire-call tracker: pass the same `Arc` to the
+        /// backends of a pair to observe their combined concurrency (the
+        /// KV file-lock serialization tests).
+        tracker: Arc<CallTracker>,
+        /// Artificial wire-call duration (sleep instead of returning at
+        /// once, so overlap between concurrent calls is observable).
+        delay: Duration,
     }
 
     impl TestClient {
         fn new() -> Arc<Self> {
+            Self::new_with(Arc::new(CallTracker::default()), Duration::ZERO)
+        }
+
+        /// A client whose mock wire calls are tracked by `tracker`
+        /// (shareable across backends) and last `delay` long.
+        fn new_with(tracker: Arc<CallTracker>, delay: Duration) -> Arc<Self> {
             Arc::new(Self {
                 saves: Arc::new(Mutex::new(Vec::new())),
                 restores: Arc::new(Mutex::new(Vec::new())),
@@ -1026,6 +1071,8 @@ mod tests {
                 save_fail_first_n: Arc::new(AtomicUsize::new(0)),
                 restore_ok: Arc::new(AtomicBool::new(true)),
                 models_up: Arc::new(AtomicBool::new(true)),
+                tracker,
+                delay,
             })
         }
 
@@ -1039,6 +1086,10 @@ mod tests {
     #[async_trait]
     impl LlamaBackend for TestClient {
         async fn save_slot(&self, slot_id: usize, basename: &str) -> Result<bool, BackendError> {
+            let _track = self.tracker.enter();
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
             self.saves
                 .lock()
                 .await
@@ -1059,6 +1110,10 @@ mod tests {
             }
         }
         async fn restore_slot(&self, slot_id: usize, basename: &str) -> RestoreOutcome {
+            let _track = self.tracker.enter();
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
             self.restores
                 .lock()
                 .await
@@ -2137,5 +2192,146 @@ mod tests {
             *raw[0].restores.lock().await,
             vec![(0usize, "whatever_k1".to_string())]
         );
+    }
+
+    /// Counts in-flight mock wire calls and records their peak concurrency.
+    #[derive(Default)]
+    struct CallTracker {
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl CallTracker {
+        fn enter(&self) -> TrackGuard<'_> {
+            let n = self
+                .in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+            TrackGuard(self)
+        }
+
+        fn in_flight(&self) -> usize {
+            self.in_flight.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn peak(&self) -> usize {
+            self.peak.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Decrements the tracker when dropped (end of a mock wire call).
+    struct TrackGuard<'a>(&'a CallTracker);
+
+    impl Drop for TrackGuard<'_> {
+        fn drop(&mut self) {
+            self.0
+                .in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Two backends (one slot each) whose mock wire calls share a single
+    /// [`CallTracker`] and last `delay` — the PD-disaggregation shape
+    /// (backends sharing one `--slot-save-path` dir) in which a concurrent
+    /// save/restore of the same KV file aborts the restoring backend.
+    fn make_tracked_pair(
+        delay: Duration,
+    ) -> (
+        Arc<SlotManager>,
+        Arc<TestClient>,
+        Arc<TestClient>,
+        Arc<CallTracker>,
+    ) {
+        let tracker = Arc::new(CallTracker::default());
+        let c0 = TestClient::new_with(Arc::clone(&tracker), delay);
+        let c1 = TestClient::new_with(Arc::clone(&tracker), delay);
+        let backends: Vec<BackendConf> = (0..2)
+            .map(|i| BackendConf {
+                url: format!("http://b{i}"),
+                n_slots: 1,
+                slot_save_path: None,
+                kv_cache: true,
+                model_id: None,
+                role: BackendRole::Both,
+            })
+            .collect();
+        let clients: Vec<Arc<dyn LlamaBackend>> = vec![
+            Arc::clone(&c0) as Arc<dyn LlamaBackend>,
+            Arc::clone(&c1) as Arc<dyn LlamaBackend>,
+        ];
+        let sm = Arc::new(SlotManager::new(&backends, clients));
+        (sm, c0, c1, tracker)
+    }
+
+    /// Regression for the PD-disaggregation backend crash (llama.cpp's
+    /// non-atomic save racing an asserting load): two backends sharing a
+    /// save dir must never run wire calls for the same KV basename
+    /// concurrently. The per-basename file lock serializes the two saves —
+    /// peak in-flight stays 1 (without it the 40 ms mock calls overlap).
+    #[tokio::test]
+    async fn save_after_same_key_serialized_across_backends() {
+        let (sm, c0, c1, tracker) = make_tracked_pair(Duration::from_millis(40));
+        let (r0, r1) = tokio::join!(
+            sm.save_after(GSlot { be: 0, slot: 0 }, "k1", "m"),
+            sm.save_after(GSlot { be: 1, slot: 0 }, "k1", "m"),
+        );
+        assert!(r0.unwrap().ok && r1.unwrap().ok);
+        assert_eq!(tracker.peak(), 1);
+        assert_eq!(
+            c0.saves.lock().await.as_slice(),
+            [(0usize, "m_k1".to_string())]
+        );
+        assert_eq!(
+            c1.saves.lock().await.as_slice(),
+            [(0usize, "m_k1".to_string())]
+        );
+    }
+
+    /// The exact crash pair: backend 0 saves key `k1` while backend 1
+    /// restores `k1` (the PD handoff). The save is waited on until it is
+    /// genuinely in flight, so the restore necessarily attempts the same
+    /// basename while the lock is held — peak in-flight must stay 1.
+    #[tokio::test]
+    async fn restore_and_save_same_key_never_overlap() {
+        let (sm, _c0, _c1, tracker) = make_tracked_pair(Duration::from_millis(40));
+        let sm2 = Arc::clone(&sm);
+        let saver = tokio::spawn(async move {
+            sm2.save_after(GSlot { be: 0, slot: 0 }, "k1", "m")
+                .await
+                .unwrap()
+        });
+        // Wait until the save is inside the mock wire call.
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while tracker.in_flight() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the save must start");
+        // Restore the same key on the other backend (direct slot acquire —
+        // no pool pick involved).
+        let guard = sm
+            .acquire_slot(GSlot { be: 1, slot: 0 }, Some("k1"), "m")
+            .await
+            .unwrap();
+        assert_eq!(guard.slot, GSlot { be: 1, slot: 0 });
+        assert_eq!(guard.restored, Some(RestoreOutcome::Restored));
+        drop(guard);
+        assert!(saver.await.unwrap().ok);
+        assert_eq!(tracker.peak(), 1);
+    }
+
+    /// The lock is per basename, not global: saves of *different* keys on
+    /// different backends overlap freely (peak in-flight is 2).
+    #[tokio::test]
+    async fn saves_of_different_keys_run_in_parallel() {
+        let (sm, _c0, _c1, tracker) = make_tracked_pair(Duration::from_millis(40));
+        let (r0, r1) = tokio::join!(
+            sm.save_after(GSlot { be: 0, slot: 0 }, "k1", "m"),
+            sm.save_after(GSlot { be: 1, slot: 0 }, "k2", "m"),
+        );
+        assert!(r0.unwrap().ok && r1.unwrap().ok);
+        assert_eq!(tracker.peak(), 2);
     }
 }

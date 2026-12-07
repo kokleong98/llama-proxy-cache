@@ -56,7 +56,10 @@
 //!   aggregate values (the bars themselves), and the page draws both
 //!   as full-width line pairs on the resource and token charts;
 //! - **recent requests** — a ring buffer of the last `max_recent`
-//!   finished requests (status, backend index, duration, key, the
+//!   finished requests (status, backend index, duration, key, the PD
+//!   disaggregation fields — how the request was served (`pd` / `sticky` /
+//!   `fallback`), the slot that ran the prefill task and the KV save
+//!   handoff duration, present when PD served the request — the
 //!   save-skip similarity of the best restore candidate — the shared
 //!   prefix's share of the request's own blocks, the metric
 //!   `SKIP_SAVE_SIMILARITY_TH` compares against — with the candidate key
@@ -80,14 +83,18 @@
 //! columns of the proxy's own CPU ms, peak RAM, disk bytes read and disk
 //! bytes written per bucket — the additive cpu/disk charts also draw the
 //! window total next to the max); the remaining tabs hold the backend table
-//! (with a per-backend Drain/Resume control button that POSTs to the
-//! proxy's own /_control operator endpoint — a drained backend shows a
+//! (with the backend's PD role and the PD pool membership it implies — a
+//! `kv_cache: false` backend is excluded from both pools, fused/fallback
+//! path only — and a per-backend Drain/Resume control button that POSTs to
+//! the proxy's own /_control operator endpoint — a drained backend shows a
 //! DRAINED badge and no new request is assigned to it until resumed), the
 //! per-backend slot occupancy grid (each backend's slots grouped under
 //! its label), the recent-requests table (with the backend index and slot
-//! of each request, the duration of its KV-cache restore / save API calls
-//! when made, and a badge per call for whether it was made, skipped or
-//! not applicable) and the KV-cache table (each distinct restored request
+//! of each request, the PD column — serving mode, prefill slot and KV
+//! transfer duration when PD served it — the duration of its KV-cache
+//! restore / save API calls when made, and a badge per call for whether it
+//! was made, skipped or not applicable) and the KV-cache table (each
+//! distinct restored request
 //! key with its lifetime restore count — and how many of those restores
 //! were warm, i.e. the picked slot already ran the KV, so the restore API
 //! call was skipped — the total duration of the restore API calls for the
@@ -692,6 +699,24 @@ pub struct RecentRow {
     /// was attempted or every save attempt errored).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_ms: Option<f64>,
+    /// `lpcache-pd-mode` for this request: how a big request was served —
+    /// `pd` (prefill and decode on separate slots), `sticky` (served in
+    /// place by a `role=both`/kv slot), or `fallback` (PD was requested but
+    /// fell back to the fused path). Missing for small requests and when PD
+    /// is disabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pd_mode: Option<String>,
+    /// `lpcache-prefill-slot` for this request: the slot that ran the PD
+    /// prefill task (missing when the request was not served by PD
+    /// disaggregation — for a fused or `sticky` request the prefill ran on
+    /// the decode slot, `slot`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_slot: Option<usize>,
+    /// `lpcache-kv-transfer-ms` for this request: the duration in ms of the
+    /// PD prefill's KV save — the handoff of the prefill's KV cache that the
+    /// decode slot restores. Missing when the request was not served by PD.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_transfer_ms: Option<f64>,
     /// `lpcache-is-big` for this request (`true` = cache-eligible, more
     /// than `BIG_THRESHOLD_WORDS` words). The page derives the `save-skip`
     /// badge from this: a big request whose restore succeeded (cold `ok`
@@ -1243,6 +1268,9 @@ impl Inner {
                 save_sim: record.save_sim,
                 restore_ms: record.restore_ms,
                 save_ms: record.save_ms,
+                pd_mode: record.pd_mode.map(|s| s.to_string()),
+                prefill_slot: record.prefill_slot,
+                kv_transfer_ms: record.kv_transfer_ms,
                 is_big: record.is_big,
                 cache_hit: record.cache_hit == Some(true),
                 coalesced: record.coalesced == Some("follower"),
@@ -2491,13 +2519,23 @@ function render(d){
   $("cap-dr").textContent = spanLabel;
   $("cap-dw").textContent = spanLabel;
   $("cap-ram").textContent = spanLabel;
-  let bt = "<table><tr><th>url</th><th>model</th><th>state</th><th>cooldown</th><th>fail streak</th><th>slots</th><th>action</th></tr>";
+  let bt = "<table><tr><th>url</th><th>model</th><th>role</th><th>pools</th><th>state</th><th>cooldown</th><th>fail streak</th><th>slots</th><th>action</th></tr>";
   p.backends.forEach((b,i)=>{
     const st = b.drained ? '<span class="badge b-warn">DRAINED</span>' : (b.down ? '<span class="badge b-err">DOWN</span>' : '<span class="badge b-ok">UP</span>');
+    // PD role badge: the specialized roles (prefill/decode) in the accent
+    // color, the general-purpose `both` default dimmed.
+    const role = b.role || "both";
+    const roleB = '<span class="badge '+(role==="both"?"b-dim":"b-acc")+'" title="PD role \u2014 which PD pool(s) this backend is tagged for (prefill | decode | both)">'+esc(role)+'</span>';
+    // PD pool membership, derived with the slot manager's pool gate (the
+    // role allows the phase AND kv_cache): a kv_cache=false backend is
+    // excluded from both pools - reachable only on the fused/fallback path.
+    const pools = b.kv_cache===false
+      ? '<span class="badge b-dim" title="kv_cache=false \u2014 excluded from both PD pools; reachable only on the fused/fallback path">fused/fallback only</span>'
+      : (role==="prefill" ? "prefill" : role==="decode" ? "decode" : "prefill + decode");
     const act = b.drained
       ? '<button type="button" class="bebtn resume" title="Clear the drain and re-join this backend: one GET /v1/models now \u2014 if it answers it re-joins immediately, otherwise the 1 s probe keeps checking until it does" onclick="beAction('+i+',\'resume\')">Resume</button>'
       : '<button type="button" class="bebtn drain" title="Take this backend out of rotation: no new request is assigned to it (in-flight requests finish normally). Hit Resume to re-join" onclick="beAction('+i+',\'drain\')">Drain</button>';
-    bt += "<tr><td>"+esc(b.url)+"</td><td>"+esc(b.model_id||"\u2013")+"</td><td>"+st+"</td><td>"+(b.cooldown_secs>0 ? b.cooldown_secs.toFixed(0)+" s" : "\u2013")+"</td><td>"+(b.failure_streak||"\u2013")+"</td><td>"+b.busy_slots+" / "+b.n_slots+"</td><td>"+act+"</td></tr>";
+    bt += "<tr><td>"+esc(b.url)+"</td><td>"+esc(b.model_id||"\u2013")+"</td><td>"+roleB+"</td><td>"+pools+"</td><td>"+st+"</td><td>"+(b.cooldown_secs>0 ? b.cooldown_secs.toFixed(0)+" s" : "\u2013")+"</td><td>"+(b.failure_streak||"\u2013")+"</td><td>"+b.busy_slots+" / "+b.n_slots+"</td><td>"+act+"</td></tr>";
   });
   bt += "</table>";
   $("backends").innerHTML = bt;
@@ -2525,7 +2563,7 @@ function render(d){
   if(ranged) rows = rows.filter(r=>r.ts >= (d.range.since==null ? 0 : d.range.since));
   if(!rows.length){ $("recent").innerHTML = '<div class="empty">no finished requests yet</div>'; }
   else {
-    let rt = "<table><tr><th>time</th><th>status</th><th>backend / slot</th><th>duration</th><th>model</th><th>key</th><th>restore</th><th>restore ms</th><th>save ms</th><th>flags</th><th>tokens (prompt/compl/cached)</th><th>ttft</th><th>gen tps</th><th>cpu</th><th>disk r/w (MB)</th><th>ram (MB)</th><th>note</th></tr>";
+    let rt = "<table><tr><th>time</th><th>status</th><th>backend / slot</th><th>duration</th><th>model</th><th>key</th><th>pd</th><th>restore</th><th>restore ms</th><th>save ms</th><th>flags</th><th>tokens (prompt/compl/cached)</th><th>ttft</th><th>gen tps</th><th>cpu</th><th>disk r/w (MB)</th><th>ram (MB)</th><th>note</th></tr>";
     rows.forEach(r=>{
       const flags = [];
       if(r.cache_hit) flags.push('<span class="badge b-acc">cache</span>');
@@ -2565,7 +2603,11 @@ function render(d){
       // call was made (small request / kv_cache disabled / save skipped —
       // see the save / save-skip flags badge).
       const svms = fmtMs(r.save_ms);
-      rt += "<tr><td>"+when+"</td><td>"+statusBadge(r.status)+"</td><td>"+(r.backend==null&&r.slot==null?"\u2013":(r.backend==null?"\u2013":r.backend)+" / "+(r.slot==null?"\u2013":r.slot))+"</td><td>"+fmtDur(r.duration_secs)+"</td><td>"+esc(r.model)+"</td><td>"+(r.key?esc(r.key):"\u2013")+"</td><td>"+rst+"</td><td>"+rsm+"</td><td>"+svms+"</td><td>"+flags.join(" ")+"</td><td>"+toks+"</td><td>"+(r.ttft_ms!=null?Math.round(r.ttft_ms)+" ms":"\u2013")+"</td><td>"+(r.gen_tps!=null?r.gen_tps.toFixed(1):"\u2013")+"</td><td>"+cpu+"</td><td>"+diow+"</td><td>"+ram+"</td><td>"+(r.reason?esc(r.reason):"")+"</td></tr>";
+      // PD disaggregation cell: how the request was served (pd/sticky/
+      // fallback), the slot that ran the prefill task and the KV save
+      // handoff duration — missing for requests PD did not serve.
+      const pdc = r.pd_mode ? r.pd_mode+(r.prefill_slot!=null?" · pf"+r.prefill_slot:"")+(r.kv_transfer_ms!=null?" · "+r.kv_transfer_ms.toFixed(1)+" ms":"") : "–";
+      rt += "<tr><td>"+when+"</td><td>"+statusBadge(r.status)+"</td><td>"+(r.backend==null&&r.slot==null?"\u2013":(r.backend==null?"\u2013":r.backend)+" / "+(r.slot==null?"\u2013":r.slot))+"</td><td>"+fmtDur(r.duration_secs)+"</td><td>"+esc(r.model)+"</td><td>"+(r.key?esc(r.key):"\u2013")+"</td><td>"+pdc+"</td><td>"+rst+"</td><td>"+rsm+"</td><td>"+svms+"</td><td>"+flags.join(" ")+"</td><td>"+toks+"</td><td>"+(r.ttft_ms!=null?Math.round(r.ttft_ms)+" ms":"\u2013")+"</td><td>"+(r.gen_tps!=null?r.gen_tps.toFixed(1):"\u2013")+"</td><td>"+cpu+"</td><td>"+diow+"</td><td>"+ram+"</td><td>"+(r.reason?esc(r.reason):"")+"</td></tr>";
     });
     rt += "</table>";
     $("recent").innerHTML = rt;
@@ -2775,6 +2817,8 @@ mod tests {
                 failure_streak: 0,
                 drained: false,
                 model_id: Some("test-model".into()),
+                role: "both".into(),
+                kv_cache: true,
             }],
             slots: vec![
                 crate::api::SlotStatus {
@@ -3331,6 +3375,11 @@ mod tests {
         // the save-skip-rule similarity of that candidate (75% of r2's own
         // blocks — the metric SKIP_SAVE_SIMILARITY_TH compares against)
         r2.save_sim = Some(0.75);
+        // r2 was served by PD disaggregation: the prefill task ran on
+        // prefill slot 1 and the KV save handoff took 14.5 ms
+        r2.pd_mode = Some("pd");
+        r2.prefill_slot = Some(1);
+        r2.kv_transfer_ms = Some(14.5);
         // r2's record carries the key's full 64-hex form (r1's did not):
         // the tally entry created by r1 is upgraded with it.
         r2.key_full = Some("ab12cd34ef56ab789a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d".into());
@@ -3445,6 +3494,15 @@ mod tests {
         // took 45.6 ms; r3's row has no field — no save completed)
         assert_eq!(v["recent"][0]["save_ms"], 45.6);
         assert!(v["recent"][1].get("save_ms").is_none());
+        // the recent ring carries the PD disaggregation fields (r2 was
+        // served by PD — mode, prefill slot, KV-transfer duration; r3 was
+        // not, so its row omits all three)
+        assert_eq!(v["recent"][0]["pd_mode"], "pd");
+        assert_eq!(v["recent"][0]["prefill_slot"], 1);
+        assert_eq!(v["recent"][0]["kv_transfer_ms"], 14.5);
+        assert!(v["recent"][1].get("pd_mode").is_none());
+        assert!(v["recent"][1].get("prefill_slot").is_none());
+        assert!(v["recent"][1].get("kv_transfer_ms").is_none());
         // the recent ring carries the is_big flag (r2 is big — its row
         // gets the save badge; r3 was forced small to prove Some(false)
         // serializes as false rather than being omitted)
@@ -3474,6 +3532,14 @@ mod tests {
         assert_eq!(v["proxy"]["in_flight"], 1);
         assert_eq!(v["proxy"]["slots"][0]["busy"], true);
         assert_eq!(v["proxy"]["backends"][0]["drained"], Value::Bool(false));
+        // the backends snapshot carries the PD role + the KV gate (the
+        // backends tab shows the role and the PD pool membership it
+        // implies — derived from these two fields)
+        assert_eq!(
+            v["proxy"]["backends"][0]["role"],
+            Value::String("both".into())
+        );
+        assert_eq!(v["proxy"]["backends"][0]["kv_cache"], Value::Bool(true));
         // success_rate = 2/3
         let r = v["counters"]["success_rate"].as_f64().unwrap();
         assert!((r - 2.0 / 3.0).abs() < 1e-9);
@@ -4299,5 +4365,37 @@ mod tests {
             "switch styling"
         );
         assert!(page.contains(".seg button.on"), "active switch styling");
+    }
+
+    #[test]
+    fn backends_tab_shows_pd_role_and_pool_columns() {
+        // The backends table carries the per-backend PD role (the
+        // `BACKENDS` role tag) and the PD pool membership it implies —
+        // derived with the slot manager's pool gate (the role allows the
+        // phase AND `kv_cache`; a `kv_cache: false` backend is excluded
+        // from both pools, fused/fallback path only).
+        let d = DashboardPlugin::new(params(json!({}))).unwrap();
+        let page = d.html();
+        // the two new columns, between `model` and `state`
+        assert!(
+            page.contains("<th>url</th><th>model</th><th>role</th><th>pools</th><th>state</th>"),
+            "role/pools columns after model"
+        );
+        // the role badge: the specialized roles (prefill/decode) in the
+        // accent color, the general-purpose `both` default dimmed
+        assert!(
+            page.contains("(role===\"both\"?\"b-dim\":\"b-acc\")"),
+            "role badge classes"
+        );
+        // the role cell escapes the configured role string
+        assert!(page.contains("esc(role)"), "escaped role badge");
+        // the pool labels: the three memberships + the kv_cache=false
+        // exclusion badge, gated on the `kv_cache` flag
+        assert!(page.contains("b.kv_cache===false"), "kv gate check");
+        assert!(page.contains("prefill + decode"), "both-pools label");
+        assert!(
+            page.contains("fused/fallback only"),
+            "kv_cache=false pool label"
+        );
     }
 }
