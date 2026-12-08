@@ -457,7 +457,7 @@ With `?since`, the range-scoped aggregates are served under `range.*`
 | `in_flight` | int | Slots held by in-flight requests |
 | `total_slots` | int | Total slots across all backends |
 | `active_groups` | int | Active coalesced groups |
-| `backends` | array | One per backend: `url`, `n_slots`, `busy_slots`, `down`, `cooldown_secs`, `failure_streak`, `drained`, `model_id` (present only with model routing) |
+| `backends` | array | One per backend: `url`, `n_slots`, `busy_slots`, `down`, `cooldown_secs`, `failure_streak`, `drained`, `model_id` (present only with model routing), `role` (PD role: `prefill` \| `decode` \| `both`), `kv_cache` (KV save/restore support — the PD pool gate) |
 | `slots` | array | One per slot: `be`, `slot`, `busy`, `last_used_secs` |
 | `live_kv` | array | Per-slot "live KV key" tags: `key` (full 64-hex), `backend`, `slot` |
 | `pinned_keys` | array | Operator-pinned KV keys (full 64-hex, sorted) |
@@ -486,10 +486,12 @@ value renders as `-` in the file.
   `lpcache-key` (first 16 hex chars) + `lpcache-key-full` (full 64-hex),
   `lpcache-n-words`, `lpcache-is-big`, `lpcache-backend`, `lpcache-slot`,
   `lpcache-restored`, `lpcache-restore-call` (`ok`/`skipped`/`rejected`/`failed`),
-  `lpcache-restore-ms`, `lpcache-save-ms`, `lpcache-restore-candidate`,
+  `lpcache-restore-candidate`,
   `lpcache-lcp-ratio`, `lpcache-save-sim`, `lpcache-cache-hit`,
   `lpcache-coalesced` (`leader`/`follower`), `lpcache-reason` (a short pipeline
-  outcome for non-successful requests).
+  outcome for non-successful requests). The per-request KV restore/save
+  durations (`restore_ms` / `save_ms`) are **not** XLF fields — they surface
+  only in the dashboard's per-request rows and aggregate stats.
 - **lpcache performance fields** (backend-reported, missing when the backend
   does not report them): `lpcache-prompt-tokens`, `lpcache-completion-tokens`,
   `lpcache-cached-tokens`, `lpcache-prefill-ms`, `lpcache-gen-ms`,

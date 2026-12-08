@@ -84,11 +84,11 @@
 //! nor counted in the dashboard's own statistics.
 
 use crate::coalesce::{Flight, SharedOutcome, SingleFlight};
-use crate::config::Config;
+use crate::config::{Config, PdDecodeMode};
 use crate::hashing;
 use crate::meta_store::MetaStore;
 use crate::procsample::ProcSample;
-use crate::slot_manager::{AcquireTimeout, GSlot, SaveOutcome, SlotGuard, SlotManager};
+use crate::slot_manager::{AcquireTimeout, GSlot, PdTask, SaveOutcome, SlotGuard, SlotManager};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Path as AxumPath, Query, State};
@@ -492,6 +492,12 @@ pub(crate) fn capture_status(state: &AppState) -> ProxyStatus {
                 failure_streak: br.failure_streak,
                 drained: br.drained,
                 model_id: b.model_id.clone(),
+                // PD role + the KV gate: the dashboard's backends tab
+                // shows the role and the PD pool membership it implies
+                // (a `kv_cache: false` backend is excluded from both
+                // pools — fused/fallback only).
+                role: b.role.as_str().to_string(),
+                kv_cache: b.kv_cache,
             }
         })
         .collect();
@@ -623,6 +629,20 @@ pub(crate) struct PipelineLog {
     /// `lpcache-reason`: a short pipeline outcome for non-successful
     /// requests (missing = the request completed normally).
     pub reason: Option<String>,
+    /// `lpcache-prefill-slot`: the slot that ran the PD prefill task (missing
+    /// when the request was not served by PD disaggregation — for a fused or
+    /// `sticky` request the prefill ran on the decode slot, so there is no
+    /// separate prefill slot to record).
+    pub prefill_slot: Option<usize>,
+    /// `lpcache-pd-mode`: how a big request was served — `pd` (prefill and
+    /// decode on separate slots), `sticky` (served in place by a
+    /// `role=both`/kv slot), or `fallback` (PD was requested but fell back to
+    /// the fused path). Missing for small requests and when PD is disabled.
+    pub pd_mode: Option<&'static str>,
+    /// `lpcache-kv-transfer-ms`: the duration in ms of the PD prefill's KV
+    /// save — the handoff of the prefill's KV cache that the decode slot
+    /// restores. Missing when the request was not served by PD.
+    pub kv_transfer_ms: Option<f64>,
     /// Shared backend-reported performance state (see [`PerfInner`]).
     /// Filled in as data arrives — the completion JSON (non-streaming) or
     /// the SSE chunks (streaming) — and read by the request log when the
@@ -851,6 +871,9 @@ impl Drop for PendingRequestLog {
             cache_hit: self.pl.cache_hit,
             coalesced: self.pl.coalesced,
             reason: self.pl.reason.clone(),
+            prefill_slot: self.pl.prefill_slot,
+            pd_mode: self.pl.pd_mode,
+            kv_transfer_ms: self.pl.kv_transfer_ms,
             prompt_tokens: perf.as_ref().and_then(|p| p.prompt_tokens),
             completion_tokens: perf.as_ref().and_then(|p| p.completion_tokens),
             cached_tokens: perf.as_ref().and_then(|p| p.cached_tokens),
@@ -1358,12 +1381,73 @@ async fn run_pipeline(
         );
     }
 
+    // PD disaggregation (see `docs/pd-disaggregation.md`): for a big request
+    // with PD enabled and a non-`fused` decode mode, hand the prefill to a
+    // dedicated prefill slot (bounded chat + KV save under the full `key`),
+    // then run the existing decode pipeline on a decode-pool slot that
+    // restores the prefill's KV. `sticky` with a `role=both`/kv slot serves
+    // in place (the fused path, no KV transfer); any prefill failure — or a
+    // `fused` mode — falls back to the fused path unchanged.
+    let pd_prefill_done = if is_big
+        && state.config.pd_disaggregation
+        && state.config.pd_decode_mode != PdDecodeMode::Fused
+    {
+        if state.config.pd_decode_mode == PdDecodeMode::Sticky && state.sm.shared_pool_nonempty() {
+            // Sticky with a shared slot: serve in place (no KV transfer).
+            pl.pd_mode = Some("sticky");
+            false
+        } else {
+            let done = run_pd_prefill(
+                state,
+                body,
+                client_model,
+                is_big,
+                key,
+                prefix,
+                blocks,
+                backend_model_id,
+                kv_model,
+                restore_key.as_deref(),
+                &mut pl,
+            )
+            .await;
+            pl.pd_mode = Some(if done { "pd" } else { "fallback" });
+            done
+        }
+    } else {
+        false
+    };
+    // A successful handoff decodes from the decode pool, restoring the
+    // prefill's KV (saved under the full `key`); the decode's bookkeeping
+    // (self-restore skip, touch/stale meta) then runs against that key.
+    if pd_prefill_done {
+        restore_key = Some(key.to_string());
+    }
+
     tracing::info!(
-        "before_acquire is_big={is_big} restore_key={}",
+        "before_acquire is_big={is_big} pd={:?} restore_key={}",
+        pl.pd_mode,
         restore_key.as_ref().map(|k| short16(k)).unwrap_or_default()
     );
 
-    let mut guard = match state.sm.acquire(restore_key.as_deref(), kv_model).await {
+    let guard_result: Result<SlotGuard, AcquireTimeout> = if pd_prefill_done {
+        match state
+            .sm
+            .acquire_pd(PdTask::Decode, restore_key.as_deref(), kv_model)
+            .await
+        {
+            Ok(g) => Ok(g),
+            // Decode pool busy: the prefill's KV is already saved under `key`,
+            // so a full-pool slot restoring it still works (fused fallback).
+            Err(AcquireTimeout) => {
+                pl.pd_mode = Some("fallback");
+                state.sm.acquire(restore_key.as_deref(), kv_model).await
+            }
+        }
+    } else {
+        state.sm.acquire(restore_key.as_deref(), kv_model).await
+    };
+    let mut guard = match guard_result {
         Ok(g) => g,
         Err(AcquireTimeout) => {
             tracing::error!(
@@ -2367,6 +2451,73 @@ async fn retry_after_failure(
         .ok()?;
     tracing::info!("chat_retry from_g={g} to_g={} attempt=1", g2.slot);
     Some(g2)
+}
+
+/// PD prefill handoff (see `docs/pd-disaggregation.md`). Acquires a
+/// prefill-pool slot, runs a bounded chat to compute the prompt KV, saves it
+/// under `key` (so the decode slot can restore it), and releases the slot.
+/// Returns `true` when the handoff succeeded (the caller then runs the decode
+/// from the decode pool, restoring the KV saved here); `false` on any failure
+/// (empty prefill pool, acquire timeout, chat or save error) — the caller
+/// falls back to the fused path, which recomputes the prefill in place.
+#[allow(clippy::too_many_arguments)]
+async fn run_pd_prefill(
+    state: &AppState,
+    body: &Value,
+    client_model: &str,
+    is_big: bool,
+    key: &str,
+    prefix: &str,
+    blocks: &[String],
+    backend_model_id: &str,
+    kv_model: &str,
+    restore_key: Option<&str>,
+    pl: &mut PipelineLog,
+) -> bool {
+    if !state.sm.pd_pool_nonempty(PdTask::Prefill) {
+        return false;
+    }
+    let guard = match state
+        .sm
+        .acquire_pd(PdTask::Prefill, restore_key, kv_model)
+        .await
+    {
+        Ok(g) => g,
+        Err(AcquireTimeout) => {
+            tracing::warn!("pd_prefill_no_slot key={}", short16(key));
+            return false;
+        }
+    };
+    let g = guard.slot;
+    let prefill_max = state.config.pd_prefill_max_tokens;
+    let mut prefill_body = build_out_body(body, client_model, is_big, g);
+    prefill_body["max_tokens"] = json!(prefill_max);
+    let prefill_slot = g.slot;
+    let client = Arc::clone(&state.clients[g.be]);
+    let chat_ok = client.chat_json(&prefill_body, Some(g.slot)).await.is_ok();
+    let save_ok = chat_ok
+        && save_big(state, g, key, prefix, blocks, backend_model_id, kv_model)
+            .await
+            .map(|out| {
+                pl.prefill_slot = Some(prefill_slot);
+                pl.kv_transfer_ms = Some(out.call_ms);
+                true
+            })
+            .unwrap_or(false);
+    state.sm.release(guard);
+    if save_ok {
+        tracing::info!(
+            "pd_prefill_done prefill_slot={prefill_slot} key={} transfer_ms={:.1}",
+            short16(key),
+            pl.kv_transfer_ms.unwrap_or(0.0)
+        );
+    } else {
+        tracing::warn!(
+            "pd_prefill_failed key={} chat_ok={chat_ok} (falling back to fused)",
+            short16(key)
+        );
+    }
+    save_ok
 }
 
 /// Runs the big-request `save_after` + `write_meta` sequence.

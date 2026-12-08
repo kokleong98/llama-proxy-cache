@@ -96,7 +96,11 @@ full prefill cost every time.
    least recently used one (`SLOT_ROUTING_POLICY=lru`), and
    waits up to 300 s for it
    (`503 all slots busy` on timeout), and releases it when the
-   response is fully handled.
+   response is fully handled. Save/restore wire calls are serialized
+   per KV basename (`kv_file_lock`): backends sharing a save directory
+   must never touch the same KV file concurrently — llama.cpp rewrites
+   its state files non-atomically, so a loader reading mid-rewrite
+   aborts the backend.
 6. **Streaming** — SSE responses are passed through byte-for-byte via a
    background reader task; the reader's cleanup step always saves the KV
    cache and writes the meta file, then releases the slot.
@@ -145,6 +149,22 @@ full prefill cost every time.
    `{lowercase(model_id)}_{key}` so different models' caches never collide
    in a shared `--slot-save-path` dir. Without `model_id`s (the default)
    behaviour is unchanged.
+10. **Prefill/decode disaggregation** (optional) — with
+    `PD_DISAGGREGATION=true`, a *big* request can be split into two
+    independently-routed tasks: a **prefill** task (a `chat` call bounded
+    to `PD_PREFILL_MAX_TOKENS` that computes the prompt KV, then
+    `action=save`) and a **decode** task (`action=restore` of that KV,
+    then the generating `chat`). Each task is routed over the per-backend
+    `role` pools (`prefill` / `decode` / `both`, default `both`), so the
+    two phases can land on different backends; `PD_DECODE_MODE` picks the
+    placement (`sticky` — reuse the prefill slot in place when it is
+    `role=both`, else hand off to a decode slot; `disagg` — always hand
+    off). The handoff reuses the existing save/restore contract (a shared
+    `--slot-save-path` dir), and every prefill failure or empty pool
+    **degrades to the fused single-slot path** — never an error; the
+    request log's `lpcache-pd-mode` records `pd` / `sticky` / `fallback`
+    (`-` on the plain fused path). See
+    [docs/pd-disaggregation.md](docs/pd-disaggregation.md).
 
 ## Stack
 
@@ -161,14 +181,14 @@ and the query string (llama.cpp accepts it in several places depending on the bu
 
 | Variable            | Default             | Meaning                                        |
 |---------------------|---------------------|------------------------------------------------|
-| `BACKENDS`          | —                   | JSON array `[{\"url\": \"...\", \"n_slots\": N, \"slot_save_path\": \"...\", \"kv_cache\": true, \"model_id\": \"...\"}, ...]` (per-backend `kv_cache` gates KV save/restore; per-backend `model_id` enables model-aware routing — all-or-nothing; see [How it works](#how-it-works)) |
+| `BACKENDS`          | —                   | JSON array `[{\"url\": \"...\", \"n_slots\": N, \"slot_save_path\": \"...\", \"kv_cache\": true, \"model_id\": \"...\", \"role\": \"both\"}, ...]` (per-backend `kv_cache` gates KV save/restore; per-backend `model_id` enables model-aware routing — all-or-nothing; per-backend `role` (`prefill` / `decode` / `both`, default `both`) tags the backend for the PD pools — a `kv_cache: false` backend joins neither; see [How it works](#how-it-works)) |
 | `LLAMA_URL`         | `http://127.0.0.1:8000` | fallback single backend when `BACKENDS` unset |
 | `N_SLOTS`           | `1`                 | fallback slot count per backend                |
 | `WORDS_PER_BLOCK`   | `100`               | words per hash block                           |
 | `BIG_THRESHOLD_WORDS` | `500`             | word count above which a request is "big"      |
 | `LCP_TH`            | `0.1`               | minimum LCP block ratio to restore a cache     |
 | `SKIP_SAVE_ON_SELF_RESTORE` | `true`        | skip the post-request KV save when the request successfully restored its own key (a cold restore's 200 proved the file's presence; a warm "already running" no-op restore skips while the key's meta file is still on disk, and re-saves to heal it when the meta is gone; ratio-1.0 prefix matches, i.e. multi-turn extensions, still save) |
-| `SKIP_SAVE_SIMILARITY_TH`   | `0`           | when `> 0`, skip the post-request KV save + meta write of a big request that successfully restored from a candidate key when the candidate's shared block prefix covers at least this fraction (0..1) of the request's own blocks — a near-duplicate extension's KV adds little beyond the candidate's (limiting KV save API calls); `0` = disabled (always save) |
+| `SKIP_SAVE_SIMILARITY_TH`   | `0.85`        | when `> 0`, skip the post-request KV save + meta write of a big request that successfully restored from a candidate key when the candidate's shared block prefix covers at least this fraction (0..1) of the request's own blocks — a near-duplicate extension's KV adds little beyond the candidate's (limiting KV save API calls); `0` = disabled (always save) |
 | `META_DIR`          | `./kv_meta`         | where `{lowercase(model_id)}_{key}.meta.json` files live |
 | `META_MAX`          | `10`                | max meta files kept (LRU); 0 = unlimited       |
 | `KV_CLEANUP_INTERVAL_SECS` | `60` (s)      | seconds between periodic KV cache + meta cleanup rounds: per conversation prefix-chain keep the newest `MAX_CHAIN_KEPT_DEPTH` keys (remove the older metas and their KV files) and re-enforce the `META_MAX` LRU bound; 0 = disabled |
@@ -183,12 +203,15 @@ and the query string (llama.cpp accepts it in several places depending on the bu
 | `STREAM_QUEUE_SIZE` | `16`                | per-request SSE channel capacity (must be >= 1) |
 | `COALESCE_REQUESTS` | `false`             | group concurrent same-cache-key requests into one backend call (Rust-only) |
 | `SLOT_ROUTING_POLICY` | `key_affinity`    | slot pick policy: `key_affinity` (prefer an idle slot already running the request's KV key, so the restore is a no-op) or `lru` (free-first, then LRU) |
+| `PD_DISAGGREGATION` | `false`             | split big requests into a prefill task (bounded `chat` + KV save) and a decode task (KV restore + generating `chat`), each routed over the per-backend `role` pools; `false` = the fused single-slot pipeline (the default behaviour) |
+| `PD_DECODE_MODE` | `sticky`             | where the decode task runs relative to the prefill: `sticky` (reuse the prefill slot in place when it is `role=both`/KV-capable, else hand off to a decode slot), `disagg` (always hand off to a separate decode slot) or `fused` (no split); any prefill failure or empty pool degrades to the fused path |
+| `PD_PREFILL_MAX_TOKENS` | `0`             | the prefill task's `max_tokens` bound (llama-server clamps a below-1 bound to one predicted token) |
 | `PLUGINS` | — | JSON **array** of plugin specs `[{"name": "...", "params": {...}}]` — built-in names: `keyword`, `qwen_guard`, `result_cache`, `chain` (prefilters, chained in list order; empty array = no prefilter), `request_log` (the request logger — a spec here takes precedence over the `REQUEST_LOG*` variables below), `payload_log` (the raw request-payload logger — a spec here takes precedence over `REQUEST_PAYLOAD_DIR` below, at most one) and `dashboard` (the real-time statistics web page, at most one); when unset, the legacy `PREFILTER_*` variables below are translated into the equivalent prefilter specs (when set, `PLUGINS` takes precedence over them) |
 | `REQUEST_LOG` | `false` | when true, one W3C-XLF record per finished request is appended to the request-log file (the built-in `request_log` plugin) |
 | `REQUEST_LOG_PATH` | `lpcache-request.log` | request-log file location; relative paths resolve against the CWD (the parent dir is created) |
 | `REQUEST_LOG_MAX_BYTES` | `10485760` (10 MiB) | rotation threshold in bytes; the file is rotated when exceeded (`<path>.1`, `<path>.2`, …); `0` = no rotation |
 | `REQUEST_LOG_KEEP` | `5` | rotated generations retained (the oldest is dropped); `0` = keep them all |
-| `REQUEST_LOG_FIELDS` | all 36 fields | comma-separated ordered subset of the known XLF field names (W3C fields + `lpcache-*` pipeline/performance/resource fields — see [Request log](#request-log)) |
+| `REQUEST_LOG_FIELDS` | all 41 fields | comma-separated ordered subset of the known XLF field names (W3C fields + `lpcache-*` pipeline/performance/resource fields — see [Request log](#request-log)) |
 | `REQUEST_PAYLOAD_DIR` | — | when set, each chat request's raw payload (plus its HTTP headers in a paired `.headers` file) is written to a unique file in this directory as it arrives — before parsing, prefiltering or backend dispatch, so malformed and rejected requests are captured too (the built-in `payload_log` plugin — see [Payload log](#payload-log)) |
 | `PREFILTER_BLOCKLIST` | —                 | **legacy** (synthesized into a `keyword` plugin when `PLUGINS` is unset): comma-separated keywords; requests whose message contents contain any are rejected with `400` before the backend (default: no prefilter) |
 | `PREFILTER_CASE_INSENSITIVE` | `true`     | **legacy**: keyword matching is case-insensitive           |
@@ -202,7 +225,9 @@ Every variable is also available as a command-line flag (see
 `--n-slots`, `--words-per-block`, `--big-threshold-words`, `--lcp-th`,
 `--skip-save-on-self-restore`, `--skip-save-similarity-th`,
 `--meta-dir`, `--meta-max`, `--kv-cleanup-interval-secs`,
-`--max-chain-kept-depth`, `--slot-save-path`, `--request-timeout`,
+`--max-chain-kept-depth`, `--pd-disaggregation`,
+`--pd-decode-mode`, `--pd-prefill-max-tokens`,
+`--slot-save-path`, `--request-timeout`,
 `--model-id`, `--port`, `--api-key` (→ `LLAMA_API_KEY`), `--log-level`,
 `--stream-queue-size`,
 `--coalesce-requests`, `--plugins` (→ `PLUGINS`),
@@ -254,10 +279,12 @@ lpcache performance fields, then lpcache resource fields —
 `REQUEST_LOG_FIELDS` selects an ordered subset): `datetime`, `cs-method`,
 `cs-uri`, `c-ip`, `cs(User-Agent)`, `cs-bytes`, `cs-time`, `sc-status`,
 `sc-bytes`, `lpcache-model`, `lpcache-stream`, `lpcache-key`,
-`lpcache-n-words`, `lpcache-is-big`, `lpcache-backend`, `lpcache-slot`,
-`lpcache-restored`, `lpcache-restore-call`, `lpcache-restore-candidate`,
+`lpcache-key-full`, `lpcache-n-words`, `lpcache-is-big`,
+`lpcache-backend`, `lpcache-slot`, `lpcache-restored`,
+`lpcache-restore-call`, `lpcache-restore-candidate`,
 `lpcache-lcp-ratio`, `lpcache-save-sim`, `lpcache-cache-hit`,
-`lpcache-coalesced`, `lpcache-reason`, `lpcache-prompt-tokens`,
+`lpcache-coalesced`, `lpcache-reason`, `lpcache-prefill-slot`,
+`lpcache-pd-mode`, `lpcache-kv-transfer-ms`, `lpcache-prompt-tokens`,
 `lpcache-completion-tokens`, `lpcache-cached-tokens`,
 `lpcache-prefill-ms`, `lpcache-gen-ms`, `lpcache-prefill-tps`,
 `lpcache-gen-tps`, `lpcache-ttft-ms`, `lpcache-cpu-ms`,
@@ -278,6 +305,15 @@ lpcache performance fields, then lpcache resource fields —
   only): time from stream start to the first SSE chunk. All of them
   render `-` when the backend did not report them (failure paths,
   non-chat requests, backends without `timings`).
+- **PD fields**: `lpcache-prefill-slot` is the slot the prefill task ran
+  on, `lpcache-pd-mode` how a big request was served (`pd` — prefill and
+  decode on separate slots; `sticky` — served in place by a
+  `role=both`/KV slot; `fallback` — PD was requested but fell back to the
+  fused path), and `lpcache-kv-transfer-ms` the prefill's KV-save duration
+  (the handoff cost). All three render `-` when PD is off or the plain
+  fused path served the request. `lpcache-key-full` carries the full
+  64-hex sha256 key (`lpcache-key` the short form) — the key part of the
+  KV basename, and what the dashboard's pin control posts.
 - **Resource fields**: `lpcache-cpu-ms`, `lpcache-disk-read-bytes` and
   `lpcache-disk-write-bytes` are the proxy process's own CPU time and
   disk I/O during the request (process-wide counters, so approximate
@@ -371,13 +407,18 @@ them: the **General** tab (shown by default) holds the throughput panel
 (requests, completion tokens and cached tokens per bucket) and a
 resources panel (the proxy's own CPU ms, disk bytes read/written and peak
 RAM per bucket), while the **Backends**, **Slots**, **Recent requests**
-and **KV Cache** tabs hold the per-backend table (with a **Drain /
+and **KV Cache** tabs hold the per-backend table (with a **role** badge
+— the backend's PD `role` — and a **pools** column showing the prefill /
+decode pool membership it implies, a `kv_cache: false` backend joining
+neither (fused/fallback only); plus a **Drain /
 Resume** action column per row — a drained backend shows a `DRAINED`
 badge and is excluded from new requests until resumed; the buttons POST
 to the proxy's own `/_control/backends/<i>/drain|resume` endpoints), the
 slot-occupancy
 grid, the recent-requests table (which carries the backend index, slot
-and the KV-restore / KV-save API call durations of each request, plus
+and the KV-restore / KV-save API call durations of each request, a
+**PD** column — serving mode, prefill slot and KV-transfer duration when
+PD served the request — plus
 per-request badges for whether each KV-cache API call was made — restore:
 `restore` / `warm` / `restore-rej` / `restore-fail`, save: `save` /
 `save-skip` (a big request whose successful restore triggered no save —
@@ -678,14 +719,14 @@ words appended — the second request logs
 
 The suite spans the core proxy (`lpcache`), the adapter plugin library
 (`lpcache-plugins`) and the configurator (`lpcache-config`) across unit,
-integration and doc tests — **396 passing tests** plus **2 ignored** doc
+integration and doc tests — **413 passing tests** plus **2 ignored** doc
 tests:
 
 | Suite | Location | Tests | Command |
 | --- | --- | ---: | --- |
-| Core proxy units | `src/` | 151 | `cargo test -p lpcache --lib` |
-| Plugin library units | `plugins/src/` | 115 | `cargo test -p lpcache-plugins --lib` |
-| Proxy integration (end-to-end) | `tests/api.rs` | 85 | `cargo test -p lpcache --test api` |
+| Core proxy units | `src/` | 163 | `cargo test -p lpcache --lib` |
+| Plugin library units | `plugins/src/` | 116 | `cargo test -p lpcache-plugins --lib` |
+| Proxy integration (end-to-end) | `tests/api.rs` | 87 | `cargo test -p lpcache --test api` |
 | Backend-client integration | `tests/client.rs` | 15 | `cargo test -p lpcache --test client` |
 | Configurator units | `configurator/src/` | 29 | `cargo test -p lpcache-config` |
 | Plugin doc tests | `plugins/src/` | 3 (1 + 2 ignored) | `cargo test -p lpcache-plugins --doc` |
@@ -694,7 +735,7 @@ Everything runs at once with `cargo test --workspace`. Narrow the run with a
 name filter (e.g. `cargo test -p lpcache --test api restore`) or add
 `-- --ignored` to also execute the ignored doctests.
 
-### Core proxy units — `lpcache` (151, `src/`)
+### Core proxy units — `lpcache` (163, `src/`)
 
 Unit tests live in `#[cfg(test)]` modules next to the code they cover.
 
@@ -727,7 +768,7 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
 - **Coalescing / single-flight** (`coalesce.rs`, 5): leader/follower entry,
   group forget, finish waking waiters with the outcome (incl. the
   early-finish wakeup race), ordered SSE append/drain.
-- **Slot management** (`slot_manager.rs`, 44): slot selection and ordering
+- **Slot management** (`slot_manager.rs`, 52): slot selection and ordering
   (free-first, used-then-oldest, multi-backend, idle-aware, and the
   `key_affinity` key-free tier — an idle slot already running the
   requested key is picked before the free/LRU tiers), model-aware
@@ -742,12 +783,25 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
   (skip while others up, all-down fail-open, cooldown expiry, escalating
   backoff, success/probe recovery) and the runtime drain control
   (drain/resume: unconditional exclusion — even the all-down fail-open
-  path — success/probe no-ops, probe-based re-join).
-- **Process sampling** (`procsample.rs`, 7): `/proc` status/io parsing
+  path — success/probe no-ops, probe-based re-join), and the PD task
+  pools (`acquire_pd`: role- and `kv_cache`-filtered prefill/decode slot
+  picks with per-pool fail-open and the sticky shared-slot check).
+- **KV meta store** (`meta_store.rs`, 6): the in-memory write-through
+  mirror of `META_DIR` — startup load, save-stage updates, post-cleanup
+  re-sync, the `live()` per-slot KV beliefs and `pinned_keys()` /
+  `keys()` for the dashboard's pin UI.
+- **Periodic cleanup** (`kv_cleanup.rs`, 12): the cleanup round — per
+  conversation prefix-chain keep the newest `MAX_CHAIN_KEPT_DEPTH` keys
+  and re-enforce the `META_MAX` LRU bound (both pin-aware), remove the
+  evicted keys' KV files, and never evict a key restored mid-round.
+- **KV file locks** (`kv_file_lock.rs`, 4): the per-basename locks
+  serializing the `action=save` / `action=restore` wire calls across the
+  backends that share a save directory.
+- **Process sampling** (`procsample.rs`, 6): `/proc` status/io parsing
   (the memory gauges and disk counters; other/malformed lines ignored),
   saturating per-field delta, and live-sampling monotonicity.
 
-### Plugin library units — `lpcache-plugins` (115, `plugins/src/`)
+### Plugin library units — `lpcache-plugins` (116, `plugins/src/`)
 
 - **Registry** (`registry.rs`, 11): builtin registration and idempotent
   global registry, custom-plugin registration, unknown/wrong-kind errors,
@@ -778,7 +832,7 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
   payload files with `{seq}-{timestamp}-{key16}` names, unique names per
   request (incl. concurrent writers), `nokey` fallback for unparseable
   payloads, `.bin` for non-UTF-8 payloads, factory `dir` validation.
-- **`dashboard`** (`dashboard.rs`, 23): factory defaults/validation, stats
+- **`dashboard`** (`dashboard.rs`, 24): factory defaults/validation, stats
   path join, counters/time-series/recent updates (incl. the per-request
   and per-bucket process resource fields — CPU ms, disk bytes read/written,
   peak RAM), resource metrics absent when records lack them, `?since`
@@ -814,7 +868,7 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
 - **Wizard** (`wizard.rs`, 3): the menu covers every action, host/port
   parsing, backend list line shapes.
 
-### Integration tests — `lpcache` (99, `tests/`)
+### Integration tests — `lpcache` (102, `tests/`)
 
 - **`tests/client.rs` (15)** — the built-in `llama` plugin's `LlamaClient`
   against the mock backend: model-id lookup (up/down), API-key authorization
@@ -822,11 +876,15 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
   non-JSON content-type, malformed/non-object bodies, HTTP errors), streaming
   (chunk reassembly, error status), save/restore status-code mapping, and
   trailing-slash base-URL normalization.
-- **`tests/api.rs` (81)** — the full proxy (axum app) in front of a mock
+- **`tests/api.rs` (87)** — the full proxy (axum app) in front of a mock
   llama.cpp backend:
   - *Basics* (2): configured model id on `/v1/models`, model defaulting.
   - *Cache lifecycle* (3): small request (no save/meta), big request (save +
     meta file), restore on the second identical big request.
+  - *PD disaggregation* (2): `disagg` mode prefilling on the prefill
+    backend (bounded chat + save, no restore) and decoding on the decode
+    backend after the KV transfer, and `fused` mode behaving exactly like
+    the legacy single big request (one save, no cross-backend transfer).
   - *Streaming & cancellation* (3): SSE passthrough + post-save, non-stream
     and stream client-cancel aborting upstream (over TCP).
   - *Provider error mapping* (4): stream error passthrough, JSON 500,
@@ -869,11 +927,12 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
     `RemoveAfterServe` cleanup, keyword blocklist running before the cache.
   - *Stale-meta cleanup* (2): meta removed after a rejected restore, meta kept
     when the slot-save dir is unvisible (remote backend).
-  - *Self-restore save skip* (3): the KV save is skipped by default
+  - *Self-restore save skip* (4): the KV save is skipped by default
     (`SKIP_SAVE_ON_SELF_RESTORE`) when a request restores its own key
     (self-restore), stays skipped on a warm self-restore whose meta
-    exists, and heals a missing meta on a warm self-restore (the
-    post-request save re-writes the KV file and meta).
+    exists, heals a missing meta on a warm self-restore (the
+    post-request save re-writes the KV file and meta), and writes no meta
+    to disk or store when the save is skipped.
   - *Similarity save skip* (3): with `SKIP_SAVE_SIMILARITY_TH`, the
     post-request KV save + meta write of a restored big request is
     skipped when its block similarity to the restore candidate (the
@@ -891,7 +950,11 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
     after requests, `?since`/`?backend` scoping (incl. the `cached`,
     `coalesced` and `coalesced_groups` scopes), routes excluded from the
     request log and aggregates, custom page path, and the restore/save API
-    call durations in the stats payload.
+    call durations in the stats payload, plus the per-backend PD `role` /
+    `kv_cache` fields and the recent-requests PD column.
+  - *KV pin control* (3): the dashboard's KV rows carry the full 64-hex
+    key for the pin control, the pin endpoint protects an entry from the
+    LRU prune, and rejects a malformed body.
 
 ### Functional & load testing
 

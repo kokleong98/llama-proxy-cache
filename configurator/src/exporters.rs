@@ -101,7 +101,7 @@ fn volume_name(p: &str) -> String {
     let flat: String = p
         .trim()
         .chars()
-        .map(|c| (c == '/' || c == '.').then(|| '_').unwrap_or(c))
+        .map(|c| if c == '/' || c == '.' { '_' } else { c })
         .collect();
     let flat = flat.trim_matches('_').to_string();
     if flat.is_empty() {

@@ -14,10 +14,11 @@ use serde_json::Value;
 use std::path::Path;
 
 /// Menu entries shown on every loop iteration.
-const SECTIONS: [&str; 7] = [
+const SECTIONS: [&str; 8] = [
     "proxy",
     "backends",
     "kv_cache",
+    "pd",
     "prefilter",
     "request_log",
     "payload_log",
@@ -104,7 +105,7 @@ pub fn run(path: &Path) -> Result<i32, String> {
             .map_err(aborted)?;
         let Some(sel) = sel else { break }; // Esc on the root menu = quit
         match sel {
-            0..=6 => {
+            0..=7 => {
                 let prefix = SECTIONS[sel];
                 let changed = match prefix {
                     "backends" => backends_menu(&mut cfg)?,
@@ -113,8 +114,8 @@ pub fn run(path: &Path) -> Result<i32, String> {
                 };
                 dirty |= changed;
             }
-            7 => review(&cfg, dirty),
-            8 => {
+            8 => review(&cfg, dirty),
+            9 => {
                 if save(path, &cfg)? {
                     return Ok(0);
                 }
@@ -155,6 +156,11 @@ fn menu_items(cfg: &LpcacheConfig, dirty: bool) -> Vec<String> {
         format!(
             "{mark} kv_cache      (lcp_th {}, block {})",
             cfg.kv_cache.lcp_th, cfg.kv_cache.words_per_block
+        ),
+        format!(
+            "{mark} pd           ({} decode, {})",
+            if cfg.pd.disaggregation { "on" } else { "off" },
+            cfg.pd.decode_mode
         ),
         format!(
             "{mark} prefilter     ({} blocklisted terms)",
@@ -232,6 +238,22 @@ fn prompt_key(cfg: &mut LpcacheConfig, key: &str) -> Result<bool, String> {
             Some(i) => policies[i].to_string(),
             None => return Ok(false), // Esc keeps the current value
         }
+    } else if key == "pd.decode_mode" {
+        let modes = ["fused", "sticky", "disagg"];
+        let def = modes
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(&cur))
+            .unwrap_or(1);
+        match Select::with_theme(&theme())
+            .with_prompt(key)
+            .items(&modes)
+            .default(def)
+            .interact_opt()
+            .map_err(aborted)?
+        {
+            Some(i) => modes[i].to_string(),
+            None => return Ok(false), // Esc keeps the current value
+        }
     } else if cur == "true" || cur == "false" {
         Confirm::with_theme(&theme())
             .with_prompt(key)
@@ -274,11 +296,12 @@ fn format_backend(i: usize, b: &BackendEntry) -> String {
         format!("model:{}", b.model_id.trim())
     };
     format!(
-        "edit {}: {} — {} slot(s), kv {}, {model}, {save}",
+        "edit {}: {} — {} slot(s), kv {}, role {}, {model}, {save}",
         i + 1,
         b.url,
         b.n_slots,
-        if b.kv_cache { "on" } else { "off" }
+        if b.kv_cache { "on" } else { "off" },
+        b.role
     )
 }
 
@@ -324,6 +347,22 @@ fn prompt_backend(be: &BackendEntry) -> Result<BackendEntry, String> {
         .default(be.kv_cache)
         .interact()
         .map_err(aborted)?;
+    let roles = ["both", "prefill", "decode"];
+    let role = match Select::with_theme(&theme())
+        .with_prompt("PD role — both (default) / prefill / decode")
+        .items(&roles)
+        .default(
+            roles
+                .iter()
+                .position(|r| r.eq_ignore_ascii_case(&be.role))
+                .unwrap_or(0),
+        )
+        .interact_opt()
+        .map_err(aborted)?
+    {
+        Some(i) => roles[i],
+        None => "both",
+    };
     Ok(BackendEntry {
         url: url.trim().trim_end_matches('/').to_string(),
         n_slots: slots
@@ -333,6 +372,7 @@ fn prompt_backend(be: &BackendEntry) -> Result<BackendEntry, String> {
         slot_save_path: save,
         kv_cache: kv,
         model_id: model.trim().to_string(),
+        role: role.to_string(),
     })
 }
 
@@ -401,16 +441,14 @@ fn backends_menu(cfg: &mut LpcacheConfig) -> Result<bool, String> {
                     .default(0)
                     .interact_opt()
                     .map_err(aborted)?
-                {
-                    if Confirm::with_theme(&theme())
-                        .with_prompt(format!("Remove {}?", cfg.backends[j].url))
+                    && Confirm::with_theme(&theme())
+                        .with_prompt(format!("Remove {}", cfg.backends[j].url))
                         .default(false)
                         .interact()
                         .map_err(aborted)?
-                    {
-                        cfg.backends.remove(j);
-                        changed = true;
-                    }
+                {
+                    cfg.backends.remove(j);
+                    changed = true;
                 }
             }
             _ => return Ok(changed), // "done"
@@ -969,6 +1007,7 @@ mod tests {
     fn section_keys_match_the_model() {
         assert_eq!(section_keys("proxy").len(), 8);
         assert_eq!(section_keys("kv_cache").len(), 11);
+        assert_eq!(section_keys("pd").len(), 3);
         assert_eq!(section_keys("prefilter").len(), 4);
         assert_eq!(section_keys("request_log").len(), 5);
         assert_eq!(section_keys("payload_log").len(), 1);
@@ -985,11 +1024,13 @@ mod tests {
             slot_save_path: String::new(),
             kv_cache: false,
             model_id: String::new(),
+            role: "both".into(),
         };
         let s = format_backend(0, &be);
         assert!(s.starts_with("edit 1: http://h:8000"));
         assert!(s.contains("4 slot(s)"));
         assert!(s.contains("kv off"));
+        assert!(s.contains("role both"));
         assert!(s.contains("model:none"));
         assert!(s.contains("save:none"));
         let be = BackendEntry {

@@ -12,11 +12,13 @@
 //!                STREAM_QUEUE_SIZE / COALESCE_REQUESTS /
 //!                SLOT_ROUTING_POLICY / LLAMA_API_KEY
 //! [[backend]]    one entry per backend (BACKENDS when >1, LLAMA_URL /
-//!                N_SLOTS / SLOT_SAVE_PATH for a single backend)
+//!                N_SLOTS / SLOT_SAVE_PATH for a single backend; per-backend
+//!                `role` tags a backend for PD pooling)
 //! [kv_cache]     WORDS_PER_BLOCK / BIG_THRESHOLD_WORDS / LCP_TH /
 //!                SKIP_SAVE_SIMILARITY_TH / META_DIR /
 //!                META_MAX / KV_CLEANUP_INTERVAL_SECS / MAX_CHAIN_KEPT_DEPTH /
 //!                SLOT_SAVE_PATH / SAVE_RETRIES / SAVE_RETRY_DELAY_MS
+//! [pd]           PD_DISAGGREGATION / PD_DECODE_MODE / PD_PREFILL_MAX_TOKENS
 //! [prefilter]    PREFILTER_BLOCKLIST / PREFILTER_CASE_INSENSITIVE /
 //!                PREFILTER_RESULT_CACHE_DIR / PREFILTER_RESULT_CACHE_TTL
 //! [request_log]  REQUEST_LOG / REQUEST_LOG_PATH / REQUEST_LOG_MAX_BYTES /
@@ -41,6 +43,7 @@ pub struct LpcacheConfig {
     #[serde(rename = "backend", default)]
     pub backends: Vec<BackendEntry>,
     pub kv_cache: KvCacheConfig,
+    pub pd: PdConfig,
     pub prefilter: PrefilterConfig,
     pub request_log: RequestLogConfig,
     pub payload_log: PayloadLogConfig,
@@ -66,6 +69,12 @@ pub struct BackendEntry {
     /// `model` (unknown model → `404`) and names the KV cache files
     /// `{lowercase(model_id)}_{key}`.
     pub model_id: String,
+    /// The PD role of this backend (`BACKENDS[].role`: `both` / `prefill` /
+    /// `decode`). Default `both`, so a stock setup is unchanged. A `decode`
+    /// backend must keep `kv_cache` on (the proxy refuses to start
+    /// otherwise); a non-decode backend with `kv_cache: false` only drops
+    /// out of the PD pools and stays on the fused/fallback path.
+    pub role: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -128,6 +137,20 @@ pub struct KvCacheConfig {
     pub save_retry_delay_ms: u64,
 }
 
+/// The PD (prefill/decode) disaggregation section (`[pd]` in TOML).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PdConfig {
+    /// `PD_DISAGGREGATION`: when `true`, big requests may be split into a
+    /// prefill task + a decode task routed to (possibly different) slots.
+    pub disaggregation: bool,
+    /// `PD_DECODE_MODE`: decode placement (`fused` | `sticky` | `disagg`).
+    pub decode_mode: String,
+    /// `PD_PREFILL_MAX_TOKENS`: `max_tokens` bound of the prefill task's
+    /// bounded chat call (`0` = the request's own `max_tokens`).
+    pub prefill_max_tokens: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrefilterConfig {
@@ -153,11 +176,11 @@ pub struct RequestLogConfig {
     pub max_bytes: u64,
     /// `REQUEST_LOG_KEEP`: rotated generations retained (`0` = keep all).
     pub keep: usize,
-    /// `REQUEST_LOG_FIELDS`: ordered subset of XLF fields (`[]` = all 33).
+    /// `REQUEST_LOG_FIELDS`: ordered subset of XLF fields (`[]` = all 41).
     pub fields: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PayloadLogConfig {
     /// `REQUEST_PAYLOAD_DIR`: dir for one file per chat-request payload
@@ -165,7 +188,7 @@ pub struct PayloadLogConfig {
     pub dir: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginsConfig {
     /// `PLUGINS`: raw JSON array of plugin specs
@@ -182,6 +205,7 @@ impl Default for BackendEntry {
             slot_save_path: String::new(),
             kv_cache: true,
             model_id: String::new(),
+            role: lpcache::config::BackendRole::Both.as_str().to_string(),
         }
     }
 }
@@ -221,6 +245,18 @@ impl Default for KvCacheConfig {
     }
 }
 
+impl Default for PdConfig {
+    fn default() -> Self {
+        Self {
+            disaggregation: lpcache::config::DEFAULT_PD_DISAGGREGATION,
+            decode_mode: lpcache::config::PdDecodeMode::default()
+                .as_str()
+                .to_string(),
+            prefill_max_tokens: lpcache::config::DEFAULT_PD_PREFILL_MAX_TOKENS,
+        }
+    }
+}
+
 impl Default for PrefilterConfig {
     fn default() -> Self {
         Self {
@@ -244,26 +280,13 @@ impl Default for RequestLogConfig {
     }
 }
 
-impl Default for PayloadLogConfig {
-    fn default() -> Self {
-        Self { dir: String::new() }
-    }
-}
-
-impl Default for PluginsConfig {
-    fn default() -> Self {
-        Self {
-            json: String::new(),
-        }
-    }
-}
-
 impl Default for LpcacheConfig {
     fn default() -> Self {
         Self {
             proxy: ProxyConfig::default(),
             backends: vec![BackendEntry::default()],
             kv_cache: KvCacheConfig::default(),
+            pd: PdConfig::default(),
             prefilter: PrefilterConfig::default(),
             request_log: RequestLogConfig::default(),
             payload_log: PayloadLogConfig::default(),
@@ -300,6 +323,27 @@ impl LpcacheConfig {
                 warnings.push(format!(
                     "backend {n} ({}): kv_cache is enabled but no slot_save_path is set — \
                      KV save/restore needs the backend's --slot-save-path dir",
+                    be.url
+                ));
+            }
+            let role = be.role.trim().to_ascii_lowercase();
+            match role.as_str() {
+                "both" | "prefill" | "decode" => {}
+                other => errors.push(format!(
+                    "backend {n}: role {other:?} is not one of both / prefill / decode"
+                )),
+            }
+            if role == "decode" && !be.kv_cache {
+                errors.push(format!(
+                    "backend {n} ({}): role 'decode' requires kv_cache=true — \
+                     a decode backend must be KV-capable",
+                    be.url
+                ));
+            }
+            if !be.kv_cache && role != "decode" {
+                warnings.push(format!(
+                    "backend {n} ({}): role '{role}' with kv_cache=false — excluded from \
+                     the PD pools (fused/fallback only)",
                     be.url
                 ));
             }
@@ -393,6 +437,23 @@ impl LpcacheConfig {
                     .into(),
             );
         }
+        if !matches!(
+            self.pd.decode_mode.trim().to_ascii_lowercase().as_str(),
+            "fused" | "sticky" | "disagg"
+        ) {
+            warnings.push(format!(
+                "pd.decode_mode {:?} is not one of fused / sticky / disagg — \
+                 the proxy would log a warning and fall back to sticky",
+                self.pd.decode_mode
+            ));
+        }
+        if self.pd.disaggregation && !self.backends.iter().any(|b| b.kv_cache) {
+            warnings.push(
+                "pd.disaggregation is on but no backend has kv_cache=true — \
+                 every request will fall back to the fused path"
+                    .into(),
+            );
+        }
 
         if self.prefilter.result_cache_ttl_secs < 0.0 {
             errors.push("prefilter.result_cache_ttl_secs must be >= 0".into());
@@ -443,6 +504,9 @@ impl LpcacheConfig {
                 }
                 if !be.model_id.trim().is_empty() {
                     o["model_id"] = serde_json::json!(be.model_id.trim());
+                }
+                if !be.role.trim().is_empty() && !be.role.trim().eq_ignore_ascii_case("both") {
+                    o["role"] = serde_json::json!(be.role.trim());
                 }
                 o
             })
@@ -535,6 +599,22 @@ impl LpcacheConfig {
             "kv cache",
             "SAVE_RETRY_DELAY_MS".into(),
             k.save_retry_delay_ms.to_string(),
+        ));
+        let pd = &self.pd;
+        v.push((
+            "pd",
+            "PD_DISAGGREGATION".into(),
+            pd.disaggregation.to_string(),
+        ));
+        v.push((
+            "pd",
+            "PD_DECODE_MODE".into(),
+            pd.decode_mode.trim().to_string(),
+        ));
+        v.push((
+            "pd",
+            "PD_PREFILL_MAX_TOKENS".into(),
+            pd.prefill_max_tokens.to_string(),
         ));
 
         let f = &self.prefilter;
@@ -652,6 +732,10 @@ impl LpcacheConfig {
         a.push(format!("--max-chain-kept-depth {}", k.max_chain_kept_depth));
         a.push(format!("--save-retries {}", k.save_retries));
         a.push(format!("--save-retry-delay-ms {}", k.save_retry_delay_ms));
+        let pd = &self.pd;
+        a.push(format!("--pd-disaggregation {}", pd.disaggregation));
+        a.push(format!("--pd-decode-mode {}", pd.decode_mode.trim()));
+        a.push(format!("--pd-prefill-max-tokens {}", pd.prefill_max_tokens));
         let f = &self.prefilter;
         if self.plugins.json.trim().is_empty() {
             if !f.blocklist.is_empty() {
@@ -728,11 +812,12 @@ impl LpcacheConfig {
             };
             let _ = writeln!(
                 s,
-                "  {}. {}  slots={}  kv_cache={}  model_id={}  slot_save_path={}",
+                "  {}. {}  slots={}  kv_cache={}  role={}  model_id={}  slot_save_path={}",
                 i + 1,
                 be.url,
                 be.n_slots,
                 be.kv_cache,
+                be.role,
                 if be.model_id.trim().is_empty() {
                     "(none)"
                 } else {
@@ -789,6 +874,11 @@ impl LpcacheConfig {
         );
         let _ = writeln!(s, "  save_retries           {}", k.save_retries);
         let _ = writeln!(s, "  save_retry_delay_ms    {}", k.save_retry_delay_ms);
+        let pd = &self.pd;
+        let _ = writeln!(s, "\n  [pd]");
+        let _ = writeln!(s, "  disaggregation         {}", pd.disaggregation);
+        let _ = writeln!(s, "  decode_mode            {}", pd.decode_mode);
+        let _ = writeln!(s, "  prefill_max_tokens     {}", pd.prefill_max_tokens);
         let f = &self.prefilter;
         let _ = writeln!(s, "\n  [prefilter]");
         let blocklist = if f.blocklist.is_empty() {
@@ -885,6 +975,9 @@ impl LpcacheConfig {
             "kv_cache.slot_save_path" => Some(self.kv_cache.slot_save_path.clone()),
             "kv_cache.save_retries" => Some(self.kv_cache.save_retries.to_string()),
             "kv_cache.save_retry_delay_ms" => Some(self.kv_cache.save_retry_delay_ms.to_string()),
+            "pd.disaggregation" => Some(self.pd.disaggregation.to_string()),
+            "pd.decode_mode" => Some(self.pd.decode_mode.clone()),
+            "pd.prefill_max_tokens" => Some(self.pd.prefill_max_tokens.to_string()),
             "prefilter.blocklist" => Some(self.prefilter.blocklist.join(",")),
             "prefilter.case_insensitive" => Some(self.prefilter.case_insensitive.to_string()),
             "prefilter.result_cache_dir" => Some(self.prefilter.result_cache_dir.clone()),
@@ -924,6 +1017,9 @@ impl LpcacheConfig {
             "kv_cache.slot_save_path",
             "kv_cache.save_retries",
             "kv_cache.save_retry_delay_ms",
+            "pd.disaggregation",
+            "pd.decode_mode",
+            "pd.prefill_max_tokens",
             "prefilter.blocklist",
             "prefilter.case_insensitive",
             "prefilter.result_cache_dir",
@@ -997,6 +1093,17 @@ impl LpcacheConfig {
             "kv_cache.save_retry_delay_ms" => {
                 self.kv_cache.save_retry_delay_ms = parse_u64(value, key)?
             }
+            "pd.disaggregation" => set_bool(&mut self.pd.disaggregation, value, key)?,
+            "pd.decode_mode" => {
+                let v = value.trim().to_ascii_lowercase();
+                if lpcache::config::PdDecodeMode::parse(&v).is_none() {
+                    return Err(format!(
+                        "key {key}: {v:?} is not a mode (fused, sticky, disagg)"
+                    ));
+                }
+                self.pd.decode_mode = v;
+            }
+            "pd.prefill_max_tokens" => self.pd.prefill_max_tokens = parse_usize(value, key)?,
             "prefilter.blocklist" => set_list(&mut self.prefilter.blocklist, value)?,
             "prefilter.case_insensitive" => {
                 set_bool(&mut self.prefilter.case_insensitive, value, key)?
@@ -1054,11 +1161,11 @@ pub fn load(path: &Path) -> Result<LpcacheConfig, String> {
 
 /// Write the config as pretty-printed TOML to `path` (parent dirs created).
 pub fn save(path: &Path, cfg: &LpcacheConfig) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     let raw = toml::to_string_pretty(cfg).map_err(|e| format!("cannot serialize config: {e}"))?;
     std::fs::write(path, raw).map_err(|e| format!("cannot write {}: {e}", path.display()))
@@ -1156,6 +1263,7 @@ mod tests {
             slot_save_path: "/data/kv2".into(),
             kv_cache: false,
             model_id: String::new(),
+            role: "both".into(),
         });
         let pairs = cfg.env_pairs();
         let get = |k: &str| {
@@ -1273,5 +1381,91 @@ mod tests {
         cfg.backends[0].model_id = "m1".into();
         let s = cfg.show("test");
         assert!(s.contains("model_id=m1"), "{s}");
+    }
+
+    #[test]
+    fn pd_section_defaults_keys_and_export() {
+        let cfg = LpcacheConfig::default();
+        assert!(!cfg.pd.disaggregation);
+        assert_eq!(cfg.pd.decode_mode, "sticky");
+        assert_eq!(cfg.pd.prefill_max_tokens, 0);
+        // an old file without [pd] falls back to the defaults
+        let back: LpcacheConfig = toml::from_str("[proxy]\nport = 8081\n").unwrap();
+        assert_eq!(back.pd, cfg.pd);
+        let toml = toml::to_string_pretty(&cfg).unwrap();
+        let back: LpcacheConfig = toml::from_str(&toml).unwrap();
+        assert_eq!(back.pd, cfg.pd);
+
+        let mut cfg = cfg;
+        cfg.set_key("pd.disaggregation", "true").unwrap();
+        cfg.set_key("pd.decode_mode", "DISAGG").unwrap();
+        cfg.set_key("pd.prefill_max_tokens", "64").unwrap();
+        assert_eq!(cfg.get_key("pd.disaggregation").as_deref(), Some("true"));
+        assert_eq!(cfg.get_key("pd.decode_mode").as_deref(), Some("disagg"));
+        assert_eq!(cfg.get_key("pd.prefill_max_tokens").as_deref(), Some("64"));
+        assert!(cfg.set_key("pd.decode_mode", "nope").is_err());
+
+        let pairs = cfg.env_pairs();
+        let get = |k: &str| {
+            pairs
+                .iter()
+                .find(|(_, key, _)| key == k)
+                .map(|(_, _, v)| v.clone())
+        };
+        assert_eq!(get("PD_DISAGGREGATION").as_deref(), Some("true"));
+        assert_eq!(get("PD_DECODE_MODE").as_deref(), Some("disagg"));
+        assert_eq!(get("PD_PREFILL_MAX_TOKENS").as_deref(), Some("64"));
+        let args = cfg.cli_args();
+        assert!(args.contains(&"--pd-disaggregation true".to_string()));
+        assert!(args.contains(&"--pd-decode-mode disagg".to_string()));
+        assert!(args.contains(&"--pd-prefill-max-tokens 64".to_string()));
+    }
+
+    #[test]
+    fn role_validation_and_export() {
+        // decode + kv_cache=false is a startup error in the proxy
+        let mut cfg = LpcacheConfig::default();
+        cfg.backends[0].role = "decode".into();
+        cfg.backends[0].kv_cache = false;
+        let (errors, _) = cfg.validate();
+        assert!(
+            errors.iter().any(|e| e.contains("role 'decode'")),
+            "{errors:?}"
+        );
+
+        // an unknown role name is an error
+        let mut cfg = LpcacheConfig::default();
+        cfg.backends[0].role = "prefill-er".into();
+        let (errors, _) = cfg.validate();
+        assert!(errors.iter().any(|e| e.contains("role")), "{errors:?}");
+
+        // non-decode + kv_cache=false is only a warning (PD pools exclusion)
+        let mut cfg = LpcacheConfig::default();
+        cfg.backends[0].role = "prefill".into();
+        cfg.backends[0].kv_cache = false;
+        let (errors, warnings) = cfg.validate();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("PD pools")),
+            "{warnings:?}"
+        );
+
+        // disaggregation on with no KV-capable backend warns about the
+        // fused-path fallback
+        let mut cfg = LpcacheConfig::default();
+        cfg.pd.disaggregation = true;
+        cfg.backends[0].kv_cache = false;
+        let (_, warnings) = cfg.validate();
+        assert!(
+            warnings.iter().any(|w| w.contains("fused path")),
+            "{warnings:?}"
+        );
+
+        // role omitted from BACKENDS json when both, present otherwise
+        let mut cfg = LpcacheConfig::default();
+        assert!(!cfg.backends_json().contains("role"));
+        cfg.backends[0].role = "prefill".into();
+        let v: serde_json::Value = serde_json::from_str(&cfg.backends_json()).unwrap();
+        assert_eq!(v[0]["role"], "prefill");
     }
 }

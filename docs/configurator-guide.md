@@ -78,10 +78,23 @@ ones, remove one, or done. Per backend you set the URL, `n_slots` (must
 match the llama-server's `-np/--parallel`), the `model_id` (optional —
 the model this backend serves; set it on **every** backend to enable
 model-aware routing, on none to keep the legacy behaviour), `slot_save_path`
-(must match its `--slot-save-path`), and a `kv` yes/no for KV save/restore
-support (llama-server ≥ 1.05.40).
+(must match its `--slot-save-path`), a `kv` yes/no for KV save/restore
+support (llama-server ≥ 1.05.40), and a PD **role** (`both` / `prefill` /
+`decode`) that tags the backend for disaggregation pools.
 
 ![backends submenu](configurator/wizard-3-backends.png)
+
+### PD disaggregation
+
+The **pd** menu section toggles `PD_DISAGGREGATION`, picks the decode
+placement (`PD_DECODE_MODE`: `fused` / `sticky` / `disagg`) and the prefill
+`max_tokens` bound (`PD_PREFILL_MAX_TOKENS`, `0` = the request's own).
+Backends join the pools through their `role` field (see
+[Backends](#backends)); validation mirrors the proxy: a `decode` backend
+without KV support is an **error**, a non-decode backend with `kv` off is a
+warning (it drops out of the pools), and disaggregation on with no
+KV-capable backend warns that every request would fall back to the fused
+path.
 
 ### Plugins
 
@@ -133,8 +146,10 @@ lpcache-config serve                     # http://127.0.0.1:8086
 lpcache-config serve --port 9000 -c /etc/lpcache/config.toml
 ```
 
-The page is a full form for every setting, a chip showing the file
-status (`saved` / `modified` / `warnings` / `invalid`), a **Reload**
+The page is a full form for every setting — proxy, backends (each with a
+**role** dropdown for PD pooling), KV cache, **PD disaggregation**,
+prefilter, request/payload log and the plugin chain — a chip showing the
+file status (`saved` / `modified` / `warnings` / `invalid`), a **Reload**
 button to pick up on-disk edits, and a live export preview on the right:
 
 ![web form](configurator/web-1-form.png)
@@ -319,7 +334,7 @@ Behaviour and worked examples:
 | `path` | text | `lpcache-request.log` | log file location; relative paths resolve against the proxy's cwd |
 | `max_bytes` | int ≥ 0 | `10485760` | rotation threshold; 0 = no rotation |
 | `keep` | int ≥ 0 | `5` | rotated generations kept; 0 = keep all |
-| `fields` | string list | all 36 | ordered subset of the 36 known XLF field names; **blank / omitted = all 36** — an explicit `[]` or a repeated field is a startup error |
+| `fields` | string list | all 41 | ordered subset of the 41 known XLF field names; **blank / omitted = all 41** — an explicit `[]` or a repeated field is a startup error |
 
 #### `payload_log` — raw request-payload logger (singleton)
 

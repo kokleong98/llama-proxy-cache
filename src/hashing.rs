@@ -403,10 +403,10 @@ fn write_meta_atomic(meta_dir: &Path, key: &str, meta: &Meta) -> std::io::Result
     // the model-prefix naming (a missing file is normal — nothing to
     // migrate).
     let legacy = meta_dir.join(format!("{key}.meta.json"));
-    if legacy.is_file() {
-        if let Err(e) = std::fs::remove_file(&legacy) {
-            tracing::warn!("write_meta_migrate_fail {}: {e}", legacy.display());
-        }
+    if legacy.is_file()
+        && let Err(e) = std::fs::remove_file(&legacy)
+    {
+        tracing::warn!("write_meta_migrate_fail {}: {e}", legacy.display());
     }
     Ok(())
 }
@@ -1080,7 +1080,7 @@ mod tests {
     fn prune_meta_never_removes_pinned_and_excludes_them_from_bound() {
         let td = tempfile::tempdir().unwrap();
         // kp is pinned and OLDEST of all; ka..ke are unpinned, oldest->newest.
-        for (i, k) in ["kp", "ka", "kb", "kc", "kd", "ke"].iter().enumerate() {
+        for k in ["kp", "ka", "kb", "kc", "kd", "ke"] {
             write_meta(td.path(), k, "p", &[], 100, "m").unwrap();
         }
         set_meta_ts(td.path(), "kp", 1.0); // pinned, oldest

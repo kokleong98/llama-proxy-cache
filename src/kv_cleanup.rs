@@ -281,7 +281,7 @@ fn short16(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::BackendConf;
+    use crate::config::{BackendConf, BackendRole};
     use crate::hashing::write_meta;
     use std::time::Duration;
 
@@ -313,6 +313,7 @@ mod tests {
                 slot_save_path: Some(save_dir.to_string_lossy().into_owned()),
                 kv_cache: true,
                 model_id: None,
+                role: BackendRole::Both,
             }],
             100,
             500,

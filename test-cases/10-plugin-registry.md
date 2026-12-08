@@ -3,7 +3,7 @@
 [← Suite index](README.md)
 
 Part of the [lpcache regression test cases](README.md): every entry maps
-1:1 to a test function; the full suite (396 tests) runs with
+1:1 to a test function; the full suite (413 tests + 2 ignored) runs with
 `cargo test --workspace`.
 
 The runtime registry: plugin factories registered by name, `PluginSpec`
