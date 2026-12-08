@@ -3738,7 +3738,11 @@ async fn make_state_dashboard(
         "llama.cpp".to_string(),
         0,
     )
-    .with_skip_save_on_self_restore(skip_save_on_self_restore);
+    .with_skip_save_on_self_restore(skip_save_on_self_restore)
+    // The similarity save-skip is pinned off: the dashboard tests exercise
+    // save/restore timings on restored big requests, which the production
+    // default (0.85) would skip.
+    .with_skip_save_similarity_th(0.0);
     let client = Arc::new(
         LlamaClient::new(&cfg.backends[0].url, cfg.request_timeout, None).expect("client"),
     );
@@ -5316,8 +5320,8 @@ async fn skip_save_similarity_th_equality_skips() {
 
 #[tokio::test]
 async fn skip_save_similarity_th_zero_keeps_always_save() {
-    // `SKIP_SAVE_SIMILARITY_TH=0` (the default): the rule is disabled and a
-    // high-similarity extension saves as before.
+    // `SKIP_SAVE_SIMILARITY_TH=0` (pinned; the production default is 0.85):
+    // the rule is disabled and a high-similarity extension saves as before.
     let (state, mock, _td) = make_state(1, None).await;
     let app = router(state);
 

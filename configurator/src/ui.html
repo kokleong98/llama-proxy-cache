@@ -108,8 +108,17 @@ footer{padding:10px 20px;color:var(--dim);font-size:12px;border-top:1px solid va
     <details open>
       <summary>Backends</summary>
       <div id="backends"></div>
-      <div class="note">One entry per llama-server. With several backends the proxy exports them as the <code>BACKENDS</code> JSON array; with one, as <code>LLAMA_URL</code> / <code>N_SLOTS</code>. <code>slot_save_path</code> must match the backend's <code>--slot-save-path</code>; uncheck <code>kv</code> for backends without KV save/restore support (llama-server &lt; 1.05.40). <code>model id</code> (optional, all-or-nothing across backends) enables model-aware routing: requests must match a backend's model or get a 404, and KV cache files are named <code>{model_id}_{key}</code>.</div>
+      <div class="note">One entry per llama-server. With several backends the proxy exports them as the <code>BACKENDS</code> JSON array; with one, as <code>LLAMA_URL</code> / <code>N_SLOTS</code>. <code>slot_save_path</code> must match the backend's <code>--slot-save-path</code>; uncheck <code>kv</code> for backends without KV save/restore support (llama-server &lt; 1.05.40). <code>model id</code> (optional, all-or-nothing across backends) enables model-aware routing: requests must match a backend's model or get a 404, and KV cache files are named <code>{model_id}_{key}</code>. <code>role</code> (both / prefill / decode) tags a backend for PD disaggregation; a <code>decode</code> backend must keep <code>kv</code> on.</div>
       <div style="padding:0 14px 12px"><button id="btn-add-backend" class="small">+ Add backend</button></div>
+    </details>
+    <details open>
+      <summary>PD disaggregation</summary>
+      <div class="grid">
+        <label class="check"><input id="f_pd" type="checkbox"> Split big requests into prefill + decode tasks (PD_DISAGGREGATION)</label>
+        <label>Decode mode (PD_DECODE_MODE)<select id="f_pd_mode"><option value="fused">fused — decode on the prefill slot</option><option value="sticky">sticky — reuse a role=both slot when available</option><option value="disagg">disagg — always a separate decode task</option></select></label>
+        <label>Prefill max tokens (0 = request's)<input id="f_pd_prefill" type="number" min="0"></label>
+      </div>
+      <div class="note">Tag backends with the <code>role</code> field above (<code>both</code> / <code>prefill</code> / <code>decode</code>) to form the PD pools; a <code>decode</code> backend must keep <code>kv</code> on. Every PD failure degrades to the fused path, so leaving this off keeps the single-slot pipeline.</div>
     </details>
     <details open>
       <summary>KV cache</summary>
@@ -143,7 +152,7 @@ footer{padding:10px 20px;color:var(--dim);font-size:12px;border-top:1px solid va
         <label>Path (REQUEST_LOG_PATH)<input id="f_rlog_path"></label>
         <label>Max bytes (0=no rotation)<input id="f_rlog_max" type="number" min="0"></label>
         <label>Keep generations (0=∞)<input id="f_rlog_keep" type="number" min="0"></label>
-        <label style="grid-column:1/-1">Fields, one per line (REQUEST_LOG_FIELDS; empty = all 28)<textarea id="f_rlog_fields" rows="3" placeholder="(all)"></textarea></label>
+        <label style="grid-column:1/-1">Fields, one per line (REQUEST_LOG_FIELDS; empty = all 41)<textarea id="f_rlog_fields" rows="3" placeholder="(all)"></textarea></label>
       </div>
     </details>
     <details open>
@@ -215,7 +224,8 @@ function collect() {
       n_slots: int(row.querySelector('[data-b="n_slots"]').value),
       model_id: row.querySelector('[data-b="model_id"]').value.trim(),
       slot_save_path: row.querySelector('[data-b="slot_save_path"]').value.trim(),
-      kv_cache: row.querySelector('[data-b="kv_cache"]').checked
+      kv_cache: row.querySelector('[data-b="kv_cache"]').checked,
+      role: row.querySelector('[data-b="role"]').value
     })),
     kv_cache: {
       words_per_block: int($('f_wpb').value),
@@ -229,6 +239,11 @@ function collect() {
       slot_save_path: $('f_save_path').value.trim(),
       save_retries: int($('f_save_retries').value),
       save_retry_delay_ms: int($('f_save_retry_ms').value)
+    },
+    pd: {
+      disaggregation: $('f_pd').checked,
+      decode_mode: $('f_pd_mode').value,
+      prefill_max_tokens: int($('f_pd_prefill').value)
     },
     prefilter: {
       blocklist: lines($('f_blocklist')),
@@ -271,6 +286,9 @@ function apply(c) {
   $('f_save_path').value = c.kv_cache.slot_save_path || '';
   $('f_save_retries').value = c.kv_cache.save_retries;
   $('f_save_retry_ms').value = c.kv_cache.save_retry_delay_ms;
+  $('f_pd').checked = !!(c.pd && c.pd.disaggregation);
+  $('f_pd_mode').value = (c.pd && c.pd.decode_mode) || 'sticky';
+  $('f_pd_prefill').value = (c.pd && c.pd.prefill_max_tokens) || 0;
   $('f_blocklist').value = (c.prefilter.blocklist || []).join('\n');
   $('f_case').checked = !!c.prefilter.case_insensitive;
   $('f_rc_dir').value = c.prefilter.result_cache_dir || '';
@@ -293,6 +311,10 @@ function backendRow(b) {
   div.appendChild(mk('input', {'data-b':'url', placeholder:'http://127.0.0.1:8000', value:b.url || ''}));
   div.appendChild(mk('input', {'data-b':'n_slots', type:'number', min:'1', value:b.n_slots || 1}));
   div.appendChild(mk('input', {'data-b':'model_id', placeholder:'model id (routing)', value:b.model_id || ''}));
+  const roleSel = mk('select', {'data-b':'role', title:'PD role: both (default), prefill or decode'});
+  ['both','prefill','decode'].forEach(r => { const o = document.createElement('option'); o.value = r; o.textContent = r; roleSel.appendChild(o); });
+  roleSel.value = b.role || 'both';
+  div.appendChild(roleSel);
   div.appendChild(mk('input', {'data-b':'slot_save_path', placeholder:'slot-save-path', value:b.slot_save_path || ''}));
   const lab = document.createElement('label'); lab.className = 'check';
   const cb = mk('input', {'data-b':'kv_cache', type:'checkbox', title:'KV cache save/restore (llama-server >= 1.05.40)'});

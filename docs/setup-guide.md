@@ -241,18 +241,58 @@ With **every** backend drained, chat requests fail fast with
 acquire fails immediately instead of waiting out the 300 s timeout);
 resume at least one backend to restore service.
 
+### 4.2.3 Prefill/decode disaggregation (optional)
+
+With `PD_DISAGGREGATION=true`, a *big* request is split into two
+independently-routed tasks instead of one fused single-slot run: a
+**prefill** task (a `chat` call bounded to `PD_PREFILL_MAX_TOKENS` that
+computes the prompt KV, then `action=save`) and a **decode** task
+(`action=restore` of that KV, then the generating `chat`). Each task is
+picked from a per-backend **role pool** — `role: prefill` backends only
+run the prefill, `role: decode` backends only run the decode, `role:
+both` (the default) serves both — so the two phases can land on different
+machines:
+
+```bash
+BACKENDS='[
+  {"url":"http://127.0.0.1:8000","n_slots":1,"slot_save_path":"/var/kv/be0","role":"prefill"},
+  {"url":"http://127.0.0.1:8001","n_slots":1,"slot_save_path":"/var/kv/be0","role":"decode"}
+]' PD_DISAGGREGATION=true PD_DECODE_MODE=disagg ./target/release/lpcache
+```
+
+Notes:
+
+- The two backends must share a `--slot-save-path` dir (here
+  `/var/kv/be0`) — the handoff is exactly the existing save/restore
+  contract.
+- `PD_DECODE_MODE` picks the placement: `sticky` (default — reuse the
+  prefill slot in place when it is `role=both`/KV-capable, i.e. no KV
+  transfer), `disagg` (always hand off to a separate decode slot) or
+  `fused` (no split).
+- A `kv_cache: false` backend joins **neither** pool (fused/fallback
+  only) and a `role: decode` + `kv_cache: false` combination is a startup
+  error.
+- **Every failure degrades, never errors**: a prefill failure, an empty
+  pool, or a decode-pool timeout all fall back to the fused single-slot
+  path. The request log's `lpcache-pd-mode` records `pd` / `sticky` /
+  `fallback` per request, and the dashboard's Backends tab shows each
+  backend's role + pool membership.
+- With `PD_DISAGGREGATION` unset (the default) the roles are inert and
+  a stock setup behaves identically. Full design:
+  [pd-disaggregation.md](pd-disaggregation.md).
+
 ### 4.3 Configuration reference
 
 | Variable              | Default                    | Meaning                                             |
 |-----------------------|----------------------------|-----------------------------------------------------|
-| `BACKENDS`            | —                          | JSON array `{"url":"...","n_slots":N,"slot_save_path":"...","kv_cache":true,"model_id":"..."}`; per-backend `slot_save_path` (the KV-file pruning dir), `kv_cache` (default `true`) and `model_id` (model-aware routing — all-or-nothing, see [4.2.1](#421-model-aware-routing-optional)) are optional |
+| `BACKENDS`            | —                          | JSON array `{"url":"...","n_slots":N,"slot_save_path":"...","kv_cache":true,"model_id":"...","role":"both"}`; per-backend `slot_save_path` (the KV-file pruning dir), `kv_cache` (default `true`), `model_id` (model-aware routing — all-or-nothing, see [4.2.1](#421-model-aware-routing-optional)) and `role` (`prefill`/`decode`/`both`, default `both`, the PD pools — see [4.2.3](#423-prefilldecode-disaggregation-optional)) are optional |
 | `LLAMA_URL`           | `http://127.0.0.1:8000`    | single-backend fallback when `BACKENDS` is unset    |
 | `N_SLOTS`             | `1`                        | slot count for the fallback backend                 |
 | `WORDS_PER_BLOCK`     | `100`                      | words per hash block (must be stable — it is part of the restore filter) |
 | `BIG_THRESHOLD_WORDS` | `500`                      | requests above this word count are "big" (saved)    |
 | `LCP_TH`              | `0.1`                      | min. shared-block ratio (0..1) to restore a cache   |
 | `SKIP_SAVE_ON_SELF_RESTORE` | `true`             | skip the post-request KV save when the request successfully restored its own key (a cold restore's 200 proved the KV file's presence; a warm "already running" no-op restore skips while the key's meta file is still on disk, and re-saves to heal it when the meta is gone); a ratio-1.0 *prefix* match (multi-turn extension) is not a self-restore and still saves |
-| `SKIP_SAVE_SIMILARITY_TH` | `0`                | when `> 0`, skip the post-request KV save + meta write of a big request that successfully restored from a candidate key when the candidate's shared block prefix covers at least this fraction (0..1) of the request's own blocks — a near-duplicate extension's KV adds little beyond the candidate's (limiting KV save API calls); `0` = disabled (always save) |
+| `SKIP_SAVE_SIMILARITY_TH` | `0.85`             | when `> 0`, skip the post-request KV save + meta write of a big request that successfully restored from a candidate key when the candidate's shared block prefix covers at least this fraction (0..1) of the request's own blocks — a near-duplicate extension's KV adds little beyond the candidate's (limiting KV save API calls); `0` = disabled (always save) |
 | `META_DIR`            | `./kv_meta` (relative to CWD) | where `{lowercase(model_id)}_{key}.meta.json` files live (legacy bare `{key}.meta.json` files are still read and migrated on next save) — use an absolute path |
 | `META_MAX`            | `10`                        | max meta files kept; oldest are pruned (with their KV files) after each save — 0 disables pruning |
 | `STARTUP_CLEANUP_KV`  | `false`                     | the startup scan of `META_DIR` also removes the orphan KV files of removed corrupt metas (the corrupt `.meta.json` files themselves are always removed) |
@@ -264,6 +304,9 @@ resume at least one backend to restore service.
 | `STREAM_QUEUE_SIZE`   | `16`                       | capacity of the per-request SSE channel that buffers streamed bytes between the background reader and the HTTP response (must be >= 1; smaller values backpressure the backend faster) |
 | `COALESCE_REQUESTS`   | `false`                    | group concurrent same-cache-key requests into one backend call (Rust-only) |
 | `SLOT_ROUTING_POLICY`   | `key_affinity`               | slot pick policy: `key_affinity` (for a request with a KV restore key, prefer an idle slot already running that key so the restore is a no-op; otherwise free-first, then least recently used) or `lru` (always free-first, then least recently used) |
+| `PD_DISAGGREGATION` | `false` | split big requests into a prefill task (bounded `chat` + KV save) and a decode task (KV restore + generating `chat`), each routed over the per-backend `role` pools (see [4.2.3](#423-prefilldecode-disaggregation-optional)); `false` = the fused single-slot pipeline |
+| `PD_DECODE_MODE` | `sticky` | where the decode task runs relative to the prefill: `sticky` (reuse the prefill slot in place when it is `role=both`/KV-capable, else hand off to a decode slot), `disagg` (always hand off to a separate decode slot) or `fused` (no split); any prefill failure or empty pool degrades to the fused path |
+| `PD_PREFILL_MAX_TOKENS` | `0` | the prefill task's `max_tokens` bound (llama-server clamps a below-1 bound to one predicted token) |
 | `LLAMA_API_KEY`       | —                          | sent to the backend as `Authorization: Bearer <key>` (llama-server `--api-key`); unset = no auth |
 | `PLUGINS`             | —                          | JSON **array** of plugin specs `[{"name": "...", "params": {...}}]`; built-in names: `keyword`, `qwen_guard`, `result_cache`, `chain` (prefilters, chained in list order; empty array = no prefilter), `request_log` (the request logger — a spec here takes precedence over the `REQUEST_LOG*` variables), `payload_log` (raw request/response payload logger — a spec here takes precedence over `REQUEST_PAYLOAD_DIR`) and `dashboard` (the real-time statistics web page, at most one). When unset, the legacy `PREFILTER_*` variables below are translated into the equivalent specs |
 | `PREFILTER_BLOCKLIST` | —                          | **legacy** (synthesized into a `keyword` plugin when `PLUGINS` is unset): comma-separated keywords; matching requests are rejected with `400` **before** any slot/backend work; unset/blank = disabled |
@@ -276,7 +319,7 @@ resume at least one backend to restore service.
 | `REQUEST_LOG_PATH`      | `lpcache-request.log`      | request-log file location; relative paths resolve against the CWD (the parent dir is created) |
 | `REQUEST_LOG_MAX_BYTES` | `10485760` (10 MiB)        | rotation threshold in bytes (`<path>.1`, `<path>.2`, …); `0` = no rotation |
 | `REQUEST_LOG_KEEP`      | `5`                        | rotated generations retained (the oldest is dropped); `0` = keep them all |
-| `REQUEST_LOG_FIELDS`    | all 36 fields              | comma-separated ordered subset of the known XLF field names (W3C + `lpcache-*` pipeline/performance/resource fields) |
+| `REQUEST_LOG_FIELDS`    | all 41 fields              | comma-separated ordered subset of the known XLF field names (W3C + `lpcache-*` pipeline/performance/resource fields) |
 | `REQUEST_PAYLOAD_DIR`   | —                          | **legacy** (synthesized into a `payload_log` plugin when `PLUGINS` is unset): the **payload-log dir**; when set, each chat request's raw request/response payload is written to files under this dir; env var only (no CLI flag) |
 
 Every variable also has a command-line flag; explicit flags take
@@ -424,7 +467,7 @@ resident memory when the request completed). Missing values render as `-`.
   file starting with a new XLF header) and at most
   `REQUEST_LOG_KEEP` (default 5) generations are kept; `0` for either
   disables rotation / keeps all generations. `REQUEST_LOG_FIELDS`
-  selects an ordered subset of the 36 known fields.
+  selects an ordered subset of the 41 known fields.
 - Logging never breaks request serving: log I/O failures are logged and
   swallowed.
 - The full field list and format details are in the
@@ -489,7 +532,8 @@ every `refresh_ms`
   a **bar / line** display toggle (persisted per browser in `localStorage`),
   which re-renders the same bars as a continuous line.
 - **Tables** (in the **Backends**, **Slots**, **Recent requests** and **KV Cache** tabs): per-backend status (URL, model id, slots, busy slots, circuit
-  breaker state, and a **Drain / Resume** action column per row — see
+  breaker state, the backend's PD `role` badge and its implied prefill /
+  decode pool membership, and a **Drain / Resume** action column per row — see
   [4.2.2](#422-runtime-drain-control-restarting-one-backend); a drained
   backend shows a `DRAINED` badge), per-slot occupancy grid, a per-key KV table
   (each distinct restored or saved key with its restore count and the
@@ -501,8 +545,9 @@ every `refresh_ms`
   model,
   stream, tokens, timing, per-request CPU, disk I/O and RAM, pipeline
   outcome, plus the duration in ms of the request's KV-restore and
-  KV-save API calls when one was made), filtered to the selected time
-  range and backend scope.
+  KV-save API calls when one was made, and — when PD served the request —
+  its PD serving mode, prefill slot and KV-transfer duration), filtered
+  to the selected time range and backend scope.
 
 Every finished request (success, error, rejection, disconnect — the same
 records the request log gets) feeds the aggregates; the live
@@ -739,14 +784,15 @@ journalctl -u lpcache -f
 - **`LCP_TH`** — `0.1` is the default. Raise toward `0.8`+ if you see weak
   matches being restored (wastes the restore); lower toward `0.05` if good
   candidates are being skipped.
-- **`SKIP_SAVE_SIMILARITY_TH`** — `0` (disabled) is the default: every
-  restored big request saves. Set it `> 0` (e.g. `0.9`) to skip the
-  post-request KV save of a request that is nearly the same KV as the
-  candidate it just restored (its block similarity to the candidate
-  exceeds the threshold) — useful when multi-turn extensions add only a
-  few blocks each and the `action=save` API calls dominate. Keep it
-  conservative: a skipped save also skips the meta write, so the extended
-  key is not cached as a future candidate until something else saves it.
+- **`SKIP_SAVE_SIMILARITY_TH`** — `0.85` is the default: a restored big
+  request whose block similarity to the restore candidate meets or
+  exceeds the threshold skips its post-request KV save; `0` disables the
+  rule (every restored big request saves). Adjust it to tune how
+  aggressively near-duplicate extensions skip saving — useful when
+  multi-turn extensions add only a few blocks each and the
+  `action=save` API calls dominate. Keep it conservative: a skipped save
+  also skips the meta write, so the extended key is not cached as a
+  future candidate until something else saves it.
 - **`n_slots`** — keep it equal to the backend's `-np`. Over-stating it makes
   the proxy pin slots that don't exist; under-stating it wastes slots.
 - **Cache size** — the proxy keeps at most `META_MAX` meta files (default

@@ -91,7 +91,7 @@ further optimizations kick in automatically:
   skipped — the saved file already holds that key's state. (A ratio-1.0
   match against a *different* key, i.e. a genuine multi-turn extension,
   still saves.)
-- **`SKIP_SAVE_SIMILARITY_TH`** (default `0` = disabled): when set `> 0`,
+- **`SKIP_SAVE_SIMILARITY_TH`** (default `0.85`; `0` = disabled): when set `> 0`,
   a big request that successfully restored from a *candidate* key also
   skips its post-request KV save when it is nearly the same KV as that
   candidate — the shared block prefix covers more than the threshold's
@@ -375,6 +375,39 @@ behaviors you smoke-test by hand are the behaviors the suite covers
 
 ---
 
+## 9. Prefill/decode disaggregation (optional)
+
+**Scenario.** A fleet is prefill-heavy: long shared prompts dominate, and
+the machine that computes the prompt KV is not the machine that should
+burn GPU-seconds generating. You want the two phases on **different
+backends** without changing the client contract.
+
+**Workflow.**
+
+```sh
+# two backends, one shared --slot-save-path dir, tagged by role:
+BACKENDS='[
+  {"url":"http://127.0.0.1:8000","n_slots":1,"slot_save_path":"/var/kv/shared","role":"prefill"},
+  {"url":"http://127.0.0.1:8001","n_slots":1,"slot_save_path":"/var/kv/shared","role":"decode"}
+]' PD_DISAGGREGATION=true PD_DECODE_MODE=disagg ./target/release/lpcache
+```
+
+A big request now runs as two independently-routed tasks: the **prefill**
+task (a `chat` bounded to `PD_PREFILL_MAX_TOKENS`, then `action=save`) on
+a `role: prefill` slot, and the **decode** task (`action=restore` of that
+KV, then the generating `chat`) on a `role: decode` slot. `PD_DECODE_MODE`
+picks the placement — `sticky` reuses a `role=both` slot in place (no KV
+transfer), `disagg` always hands off, `fused` disables the split. Every
+failure (prefill error, empty pool, decode timeout) **degrades to the
+fused single-slot path** — the request never errors because of PD; the
+request log's `lpcache-pd-mode` and the dashboard record which path each
+request took. Full design and implementation notes:
+[pd-disaggregation.md](pd-disaggregation.md); setup:
+[setup-guide.md §4.2.3](setup-guide.md#423-prefilldecode-disaggregation-optional).
+
+**Knobs.** `PD_DISAGGREGATION`, `PD_DECODE_MODE`, `PD_PREFILL_MAX_TOKENS`,
+`BACKENDS[*].role` (a `kv_cache: false` backend joins neither pool).
+
 ## Summary map
 
 | Use case | Key features | Main knobs |
@@ -388,3 +421,4 @@ behaviors you smoke-test by hand are the behaviors the suite covers
 | Safety gate (§6) | prefilter chain: `keyword`, `qwen_guard` | `PLUGINS` (chain order), `on_error`, `reject_*` |
 | Audit & observability (§7) | W3C-XLF request log, payload log, dashboard | `REQUEST_LOG*`, `REQUEST_PAYLOAD_DIR`, `PLUGINS: dashboard` |
 | Dev/test without GPUs (§8) | `mock_llama`, `load_test`, configurator, mock-based test suite | — |
+| Prefill/decode split (§9) | PD task pools, KV handoff via save/restore, fused fallback | `PD_DISAGGREGATION`, `PD_DECODE_MODE`, `PD_PREFILL_MAX_TOKENS`, `BACKENDS[*].role` |

@@ -107,6 +107,9 @@ Cargo workspace, three crates:
 | `config` | `config.py` | CLI + env parsing, precedence, defaults, `BACKENDS`/`PLUGINS` JSON validation |
 | `hashing` | `hashing.py` | word tokenization, block hashes, cache key, meta files, LCP candidate scan, LRU pruning |
 | `slot_manager` | `slot_manager.py` | global slots, per-slot semaphores, routing policy, circuit breaker, drain, save/restore orchestration |
+| `kv_file_lock` | — (Rust-only) | per-basename mutexes serializing the `action=save` / `action=restore` wire calls across backends that share a save dir |
+| `meta_store` | — (Rust-only) | in-memory write-through mirror of `META_DIR`: restore-candidate selection, per-slot KV beliefs (`live()`), pinned keys |
+| `kv_cleanup` | — (Rust-only) | periodic cleanup rounds: per conversation-chain depth eviction + `META_MAX` LRU re-enforcement (pin-aware), removing the evicted keys' KV files |
 | `coalesce` | — (Rust-only) | singleflight grouping of concurrent same-key requests |
 | `app` | `app.py` | axum router, request pipeline, streaming pump, log/dashboard middleware |
 | `main` | `proxycache.py` | entry point: parse config, load plugins from the registry, wire `AppState`, serve |
@@ -182,7 +185,7 @@ implements it; `GET /v1/models` and the `/_control/*` endpoints bypass it):
       warm "already running" skip only while the key's meta exists; a
       missing meta → save to heal it), or the restore succeeded and the
       candidate's block similarity (lcp / len(request blocks)) exceeds
-      SKIP_SAVE_SIMILARITY_TH (0 = disabled)
+      SKIP_SAVE_SIMILARITY_TH (default 0.85; 0 = disabled)
       else backend action=save, retried SAVE_RETRIES × SAVE_RETRY_DELAY_MS
       on success: last-KV := key, touch/write meta, LRU prune (META_MAX)
       which also removes same-named KV files from visible slot-save dirs
@@ -209,6 +212,12 @@ Key invariants:
   response body's `Drop` (the only hook a disappearing body offers);
   dashboard updates are in-memory. All failures are warned and
   swallowed.
+- **PD splitting never breaks serving** — with `PD_DISAGGREGATION` on, a
+  big request is first handed to a **prefill task** (a bounded `chat`
+  plus a KV save under the request's full key) on a `role`-eligible
+  slot; a prefill failure, an empty PD pool, or a decode-pool timeout
+  all degrade to the fused single-slot path (`lpcache-pd-mode=fallback`),
+  and with PD off the fused path is byte-for-byte the legacy pipeline.
 
 ## 5. Core components
 
@@ -333,6 +342,19 @@ optional `model_id`.
   probe fails, the sentinel stays and the background loop keeps trying.
 - **Observability hooks**: `slot_snapshot()` (occupancy + LRU age for
   the dashboard's slot grid) and per-backend breaker status.
+- **PD task pools**: with `PD_DISAGGREGATION` on, `acquire_pd(task, …)`
+  picks from the per-backend `role` pools — prefill: `role ∈ {prefill,
+  both}`, decode: `role ∈ {decode, both}` — both hard-gated on
+  `kv_enabled` (a `kv_cache: false` backend joins neither pool,
+  fused/fallback only), each running the same tier logic
+  (`key_affinity → free → LRU`) with per-pool fail-open; the prefill
+  task's affinity key is the LCP restore candidate, the decode task's
+  the request's own key.
+- **KV file locks**: the save/restore wire calls hold a per-basename
+  lock (`kv_file_lock`) — backends sharing a save directory must never
+  touch the same KV file concurrently (llama.cpp rewrites its state
+  files non-atomically; a loader reading mid-rewrite aborts the
+  backend).
 
 ### 5.4 `coalesce` — singleflight
 
@@ -406,8 +428,8 @@ cleanup), the save re-runs and *heals* the meta/KV pair. A ratio-1.0
 restore from a *different* key always still saves (the file holds the
 other key's state).
 
-**The similarity save skip** (`SKIP_SAVE_SIMILARITY_TH`, default `0` =
-disabled): when the threshold is `> 0` and a request successfully
+**The similarity save skip** (`SKIP_SAVE_SIMILARITY_TH`, default `0.85`;
+`0` = disabled): when the threshold is `> 0` and a request successfully
 restored from a *candidate* key, the post-request save (and with it the
 meta write — the two are always a pair) is also skipped when the
 candidate's shared block prefix covers at least the threshold's fraction
@@ -536,6 +558,8 @@ Failure classes and their treatment (each has dedicated tests):
 | Restore transport error | treated as transient (`Failed`); request proceeds un-restored — deliberate deviation from Python, whose unhandled error also leaked the slot lock |
 | KV save: backend 500 | retried `SAVE_RETRIES` ×; final 500 → save reported failed, request still succeeded |
 | KV save: transport error | retried `SAVE_RETRIES` ×; final `Err` → request 500 |
+| Concurrent KV writes to the same basename (backends sharing a save dir) | serialized by the per-basename `kv_file_lock` held across the save/restore wire calls — llama.cpp rewrites its state files non-atomically, so a loader reading mid-rewrite aborts the backend |
+| PD prefill failure / empty or unrescuable PD pool | degrades to the fused single-slot path (`lpcache-pd-mode=fallback`) — never an error |
 | Backend connection failure (restore/chat) | circuit breaker cooldown `5 s × 2^streak` (cap 60 s); the in-flight request is retried once on another backend; a failing request also stamps the slot used so traffic moves on |
 | All backends down | fail-open: selection falls through, the request surfaces the real backend error (drained backends are never picked even here) |
 | Backend recovery | 1 s probe loop (`GET /v1/models`); healthy probe clears cooldown + streak |
@@ -564,7 +588,10 @@ reversed; (4) every adapter side-channel is failure-isolated.
   actual request mutual exclusion (held across awaits, released by RAII);
   atomics (`AtomicU64`/`AtomicU32`/`AtomicBool`) for LRU stamps, breaker
   deadlines, streaks, and drain flags; `tokio::sync::Notify` to wake
-  coalescing followers.
+  coalescing followers. Save/restore wire calls additionally hold a
+  per-basename `kv_file_lock` mutex across the backend call (the lock
+  guards the wire call, not memory); the KV + meta cleanup round runs on
+  the blocking pool, lock-free with the request path.
 - **Blocking work**: only the payload-log write runs on the blocking
   pool (`spawn_blocking`) so a slow disk never stalls the request hot
   path; the other disk work (meta scans/writes/pruning, the XLF append
@@ -580,18 +607,18 @@ reversed; (4) every adapter side-channel is failure-isolated.
 ## 10. Testing architecture
 
 A four-layer pyramid, all runnable with `cargo test --workspace`
-(359 tests incl. 1 doctest, ~4 s — no real `llama-server`, model files,
-or network access required; the full catalog with per-test runnable
-filters lives in [test-cases/](../test-cases/README.md)):
+(413 tests incl. 1 doctest + 2 ignored, ~3 s — no real `llama-server`,
+model files, or network access required; the full catalog with per-test
+runnable filters lives in [test-cases/](../test-cases/README.md)):
 
 1. **Pure functions** — `hashing` (tokenization, block hashes, LCP, meta
    read/write/prune/cleanup) and `config` parsing/precedence: fast,
    sync, table-driven.
 2. **Components** — `coalesce` (singleflight semantics), the built-in
    plugins against fakes (`TestClient` backend stubs, temp dirs),
-   `slot_manager` (36 async tests: selection tiers, locking, breaker,
-   drain, save retries), and the plugin registry (specs, loading,
-   chaining).
+   `slot_manager` (52 async tests: selection tiers, locking, breaker,
+   drain, save retries, PD task pools), and the plugin registry (specs,
+   loading, chaining).
 3. **End-to-end** — `tests/api.rs`: the real axum router + real reqwest
    client against an in-process `MockLlama` (the same mock as the
    `mock_llama` example) on free localhost ports: restore/save flows,
@@ -641,13 +668,15 @@ dedicated tests, cross-referenced in the catalog.
   llama-server flags, precedence & gotchas, runtime backend control
 - [PLUGINS.md](../PLUGINS.md) — plugin API, built-ins, custom-plugin how-to,
   configuration recipes, live validation notes
-- [docs/pd-disaggregation.md](pd-disaggregation.md) — proposed design for
-  splitting prefill and decode into two independently-routable tasks (PD
-  disaggregation)
+- [docs/pd-disaggregation.md](pd-disaggregation.md) — design + initial
+  implementation for splitting prefill and decode into two
+  independently-routable tasks (PD disaggregation): role pools,
+  `sticky`/`disagg`/`fused` decode modes, the KV handoff, and its
+  observability fields
 - [docs/setup-guide.md](setup-guide.md) — end-to-end setup (llama-server
   flags, systemd, verification, troubleshooting)
 - [docs/configurator-guide.md](configurator-guide.md) — the
   `lpcache-config` CLI wizard and web UI
 - [docs/use-cases.md](use-cases.md) — scenario-driven use cases
 - [test-cases/README.md](../test-cases/README.md) — 1:1 regression test
-  catalog (359 tests) with per-test runnable filters
+  catalog (413 tests) with per-test runnable filters

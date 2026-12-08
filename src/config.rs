@@ -19,8 +19,8 @@
 //!   still on disk (a missing meta file makes the save re-write the pair,
 //!   healing it); a ratio-1.0 *prefix* match, i.e. a multi-turn extension,
 //!   is not a self-restore and still saves)
-//! - `SKIP_SAVE_SIMILARITY_TH` (`0` = disabled; when `> 0`, a big request
-//!   that successfully restored from a candidate key skips the post-request
+//! - `SKIP_SAVE_SIMILARITY_TH` (default `0.85`; `0` disables; when `> 0`, a
+//!   big request that successfully restored from a candidate key skips the
 //!   `action=save` + meta write when its block similarity to that candidate
 //!   exceeds the threshold — the shared block prefix's share of the
 //!   request's own blocks, `lcp / len(request blocks)`, near `1.0` when the
@@ -52,10 +52,11 @@
 //! - `COALESCE_REQUESTS` (`false`; when true, concurrent requests with the
 //!   same KV cache key are grouped into a single backend call regardless of
 //!   generation parameters — see the `coalesce` module)
-//! - `SLOT_ROUTING_POLICY` (`lru`; the slot pick policy — `key_affinity`
-//!   prefers, for a request that carries a KV restore key, an idle slot
-//!   already running that key, so the restore becomes a zero-wire-call skip;
-//!   unknown values fall back to the default with a warning)
+//! - `SLOT_ROUTING_POLICY` (`key_affinity`; the slot pick policy — the
+//!   default `key_affinity` prefers, for a request that carries a KV restore
+//!   key, an idle slot already running that key, so the restore becomes a
+//!   zero-wire-call skip; `lru` is the original free-first/least-recently-used
+//!   pick; unknown values fall back to the default with a warning)
 //! - `SAVE_RETRIES` (3) and `SAVE_RETRY_DELAY_MS` (1000): a failed KV cache
 //!   save (backend 500 or network/other error) is retried by the slot
 //!   manager up to `SAVE_RETRIES` times, waiting `SAVE_RETRY_DELAY_MS`
@@ -135,13 +136,13 @@ pub const DEFAULT_WORDS_PER_BLOCK: usize = 100;
 pub const DEFAULT_BIG_THRESHOLD_WORDS: usize = 500;
 pub const DEFAULT_LCP_TH: f64 = 0.1;
 pub const DEFAULT_SKIP_SAVE_ON_SELF_RESTORE: bool = true;
-/// `SKIP_SAVE_SIMILARITY_TH` default: `0` = the similarity save-skip rule
-/// is disabled (every restored big request saves). When `> 0`, a big
-/// request that successfully restored from a candidate key skips the
-/// post-request KV save + meta write when the candidate's shared block
-/// prefix covers at least this fraction of the request's blocks
-/// (the block similarity, `lcp / len(request blocks)`).
-pub const DEFAULT_SKIP_SAVE_SIMILARITY_TH: f64 = 0.0;
+/// `SKIP_SAVE_SIMILARITY_TH` default: `0.85` — a big request that
+/// successfully restored from a candidate key skips the post-request KV
+/// save + meta write when the candidate's shared block prefix covers at
+/// least this fraction of the request's blocks (the block similarity,
+/// `lcp / len(request blocks)`). `0` disables the rule (every restored
+/// big request saves).
+pub const DEFAULT_SKIP_SAVE_SIMILARITY_TH: f64 = 0.85;
 pub const DEFAULT_META_DIR: &str = "kv_meta";
 pub const DEFAULT_META_MAX: usize = 10;
 pub const DEFAULT_STARTUP_CLEANUP_KV: bool = false;
@@ -363,7 +364,7 @@ pub struct Config {
     /// KV save + meta write when the candidate's shared block prefix
     /// covers at least this fraction of the request's own blocks
     /// (`lcp / len(request blocks)`, see `hashing::block_similarity`).
-    /// `0` = disabled (the historical always-save behaviour).
+    /// Default `0.85`; `0` = disabled (the historical always-save behaviour).
     pub skip_save_similarity_th: f64,
     pub meta_dir: PathBuf,
     /// LRU bound on the number of meta files kept (0 = unlimited).
@@ -1362,7 +1363,7 @@ Options:
   --big-threshold-words <N>     BIG_THRESHOLD_WORDS  word count making a request "big" (default 500)
   --lcp-th <F>                  LCP_TH               min. shared-block ratio 0..1 to restore a cache (default 0.1)
   --skip-save-on-self-restore <BOOL>  SKIP_SAVE_ON_SELF_RESTORE  skip the post-request KV save when the request successfully restored its own key (the file already holds that state; ratio-1.0 prefix matches still save) (default true)
-  --skip-save-similarity-th <F>  SKIP_SAVE_SIMILARITY_TH  skip the post-request KV save of a restored big request when its block similarity to the restore candidate (the shared block prefix's share of the request's blocks) meets or exceeds this threshold 0..1 (limiting KV save API calls) (default 0 = disabled)
+  --skip-save-similarity-th <F>  SKIP_SAVE_SIMILARITY_TH  skip the post-request KV save of a restored big request when its block similarity to the restore candidate (the shared block prefix's share of the request's blocks) meets or exceeds this threshold 0..1 (limiting KV save API calls) (default 0.85; 0 = disabled)
   --meta-dir <PATH>             META_DIR             meta file dir (default ./kv_meta, relative to CWD)
   --meta-max <N>                META_MAX             max meta files kept; oldest pruned (default 10, 0 = unlimited)
   --startup-cleanup-kv <BOOL>   STARTUP_CLEANUP_KV   the startup meta scan also removes the orphan KV files of removed corrupt metas (default false; the corrupt meta files themselves are always removed)

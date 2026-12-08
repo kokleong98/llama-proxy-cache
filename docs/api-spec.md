@@ -486,10 +486,12 @@ value renders as `-` in the file.
   `lpcache-key` (first 16 hex chars) + `lpcache-key-full` (full 64-hex),
   `lpcache-n-words`, `lpcache-is-big`, `lpcache-backend`, `lpcache-slot`,
   `lpcache-restored`, `lpcache-restore-call` (`ok`/`skipped`/`rejected`/`failed`),
-  `lpcache-restore-ms`, `lpcache-save-ms`, `lpcache-restore-candidate`,
+  `lpcache-restore-candidate`,
   `lpcache-lcp-ratio`, `lpcache-save-sim`, `lpcache-cache-hit`,
   `lpcache-coalesced` (`leader`/`follower`), `lpcache-reason` (a short pipeline
-  outcome for non-successful requests).
+  outcome for non-successful requests). The per-request KV restore/save
+  durations (`restore_ms` / `save_ms`) are **not** XLF fields — they surface
+  only in the dashboard's per-request rows and aggregate stats.
 - **lpcache performance fields** (backend-reported, missing when the backend
   does not report them): `lpcache-prompt-tokens`, `lpcache-completion-tokens`,
   `lpcache-cached-tokens`, `lpcache-prefill-ms`, `lpcache-gen-ms`,

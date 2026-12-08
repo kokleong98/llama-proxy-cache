@@ -3726,7 +3726,7 @@ mod tests {
             None,
             None,
         );
-        assert!(e.restore_counts.get("key-save-only").is_none());
+        assert!(!e.restore_counts.contains_key("key-save-only"));
         assert_eq!(e.restore_counts.get("key-new2").unwrap().count, 1);
         assert_eq!(e.restore_counts.len(), MAX_KV_KEYS);
     }

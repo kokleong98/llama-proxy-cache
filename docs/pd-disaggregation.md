@@ -5,8 +5,18 @@ separately-routable tasks — **prefill** (build the prompt KV cache) and
 **decode** (generate the completion from that KV) — each routed to *any*
 available slot, optionally on different backends.
 
-**Status:** design / proposal (not yet implemented). Companion reading:
-[architecture.md](architecture.md) (the current fused pipeline),
+**Status:** initial implementation landed — the per-backend `role` pools
+(`SlotManager::acquire_pd`), the `PD_DISAGGREGATION` / `PD_DECODE_MODE` /
+`PD_PREFILL_MAX_TOKENS` flags, the `sticky` / `disagg` / `fused` decode
+modes and the fused fallback on every failure are implemented and tested
+(5 `slot_manager` unit tests + 2 `tests/api.rs` E2E tests — see
+[test-cases/06](../test-cases/06-slot-management.md) and
+[test-cases/07](../test-cases/07-api-e2e.md)). The prefill task reuses the
+**existing wire calls** — a bounded `chat` plus `action=save` (strategy
+(A) of §8) — so no new `LlamaBackend` trait method was added; the
+native-prefill seam (strategy (B)) and the remaining planned tests (§13)
+are still open. Companion reading:
+[architecture.md](architecture.md) (the fused pipeline),
 [PARAMETERS.md](../PARAMETERS.md), [PLUGINS.md](../PLUGINS.md).
 
 ---
@@ -327,6 +337,13 @@ transfer failure mode — strictly more robust. New `lpcache-reason` values:
 | `app.rs` | Split steps ⑦–⑩ into a **prefill task** and a **decode task** orchestrated around the KV handoff + handoff decision; the SSE streaming reader belongs to the decode task only. |
 | `coalesce.rs` | Unchanged for prefill; decode followers still follow the leader's SSE pump. |
 | `meta_store.rs` / `hashing.rs` | Reused for the KV key; the prefill task writes the meta on save. |
+
+> **Implementation note:** the landed version keeps the `LlamaBackend`
+> trait untouched — the prefill task is orchestrated in `app.rs`
+> (`run_pd_prefill`) from the existing `chat` (bounded to
+> `PD_PREFILL_MAX_TOKENS`) and `action=save` wire calls, and the decode
+> task from `action=restore` + `chat`; the `prefill_slot` seam above
+> stays a design option for strategy (B).
 
 ## 11. Configuration surface
 

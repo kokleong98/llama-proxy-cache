@@ -245,6 +245,9 @@ client ─▶ request-log + dashboard middleware         (app.rs: request_log_mi
              Accept → continue · Reject → 4xx · Serve → cached result (STOP)
        ─▶ coalescing (coalesce.rs: SingleFlight)     leader / follower
        ─▶ slot acquisition (slot_manager.rs)         breaker + cross-backend retry
+       ─▶ (PD) prefill task when PD_DISAGGREGATION  (app.rs: run_pd_prefill)
+             bounded chat + KV save on a role-pool slot; any failure
+             degrades to the fused path (lpcache-pd-mode=fallback)
        ─▶ KV restore (hashing.rs: LCP candidate)     big requests only
        ─▶ (2) LlamaBackend chat (stream or JSON)
        ─▶ (3) ResultStore.store(model_id, key, 200, body)
@@ -265,7 +268,7 @@ file, and never leads or joins a coalesced group**.
 | `app.rs` | The axum `Router` and handlers (`models`, `chat`, the `/_control/*` routes, the dashboard routes); the request pipeline; the `request_log_middleware`; `PendingRequestLog` (writes the XLF record from `Drop` when the response body finishes); `AppState` (the shared state, Python's `app.state`). |
 | `config.rs` | `Config` (all resolved settings), `Cli` (arg parsing), env-var / CLI / default precedence, `validate_backends` (the all-or-nothing model-routing check), `plugin_specs` (synthesising legacy `PREFILTER_*`/`REQUEST_LOG*` into specs). |
 | `hashing.rs` | `raw_prefix`, `words_from_text`, `block_hashes_from_text`, the cache key, LCP (`find_best_restore_candidate_metas`), meta read/write/prune (`write_meta_meta`, `prune_meta`, `clean_corrupt_meta`), the `Meta` struct. |
-| `slot_manager.rs` | The slot pool with per-slot locks; the routing policy (`key_affinity` default, `lru`); the per-backend circuit breaker (escalating cooldown, 1 s probe); `drain`/`resume`; `save_after` (with retries) and `restore_slot` orchestration; the per-slot `last_kv` belief; save/restore wire calls serialized per KV basename via `kv_file_lock`. |
+| `slot_manager.rs` | The slot pool with per-slot locks; the routing policy (`key_affinity` default, `lru`); the per-backend circuit breaker (escalating cooldown, 1 s probe); `drain`/`resume`; `save_after` (with retries) and `restore_slot` orchestration; the per-slot `last_kv` belief; the PD task pools (`acquire_pd`: role- and `kv_cache`-filtered prefill/decode picks with per-pool fail-open); save/restore wire calls serialized per KV basename via `kv_file_lock`. |
 | `coalesce.rs` | `SingleFlight` — groups concurrent same-key requests into a `Flight`; the leader runs the pipeline and the followers share its `SharedOutcome`. |
 | `meta_store.rs` | `MetaStore` — the in-memory write-through mirror of `META_DIR`; restore-candidate selection reads it; `live()` tags slots with the key they run; `pinned_keys()` / `keys()` back the dashboard's pin UI. |
 | `kv_cleanup.rs` | The periodic cleanup round (chain-depth eviction + `META_MAX` LRU re-enforcement), run on the blocking pool, lock-free with the request path. |
@@ -351,9 +354,12 @@ fall back to the default; booleans accept `1/true/yes/on` and `0/false/no/off`
 (case-insensitive).
 
 `BACKENDS` is a JSON array of backend objects; each entry's optional
-`slot_save_path`, `kv_cache` and `model_id` fields are per-backend.
+`slot_save_path`, `kv_cache`, `model_id` and `role` fields are per-backend.
 `model_id` is **all-or-nothing** — `Config::validate_backends` rejects a mixed
-set as a startup error (it names the offending entries).
+set as a startup error (it names the offending entries); `role`
+(`prefill`/`decode`/`both`, default `both`) tags the backend for the PD task
+pools (`PD_DISAGGREGATION`) — a `kv_cache: false` backend joins neither pool
+and a `decode` + `kv_cache: false` combination is a startup error.
 
 ---
 

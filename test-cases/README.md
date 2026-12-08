@@ -8,8 +8,8 @@ documents every test with its exact runnable filter, sync/async kind and
 source line, plus the module's fixtures/helpers, how to run just that
 module, and a coverage map of the surface it exercises.
 
-**Total: 318 test cases** — 134 lpcache unit + 84 lpcache-plugins
-unit + 85 API integration + 15 client integration.
+**Total: 325 test cases** — 139 lpcache unit + 84 lpcache-plugins
+unit + 87 API integration + 15 client integration.
 
 | # | Suite | Location | Tests | Kinds |
 |---|-------|----------|-------|-------|
@@ -18,8 +18,8 @@ unit + 85 API integration + 15 client integration.
 | 3 | [Hashing, meta files, pruning](03-hashing.md) | `src/hashing.rs` | 33 | 33 sync |
 | 4 | [Request coalescing (`SingleFlight`)](04-coalescing.md) | `src/coalesce.rs` | 5 | 3 sync + 2 async |
 | 5 | [llama backend client plugin](05-llama-backend-plugin.md) | `plugins/src/builtin/llama.rs` | 5 | 4 sync + 1 async |
-| 6 | [Slot management (selection, locks, breaker, drain)](06-slot-management.md) | `src/slot_manager.rs` | 47 | 47 async |
-| 7 | [API end-to-end (proxy ↔ mock llama.cpp)](07-api-e2e.md) | `tests/api.rs` | 85 | 85 async |
+| 6 | [Slot management (selection, locks, breaker, drain, PD pools)](06-slot-management.md) | `src/slot_manager.rs` | 52 | 52 async |
+| 7 | [API end-to-end (proxy ↔ mock llama.cpp)](07-api-e2e.md) | `tests/api.rs` | 87 | 87 async |
 | 8 | [Backend client — HTTP behavior](08-backend-client.md) | `tests/client.rs` | 15 | 15 async |
 | 9 | [Result cache plugin](09-result-cache-plugin.md) | `plugins/src/builtin/result_cache.rs` | 23 | 12 sync + 11 async |
 | 10 | [Plugin registry (specs, loading, chaining)](10-plugin-registry.md) | `plugins/src/registry.rs` | 11 | 11 sync |
@@ -27,23 +27,23 @@ unit + 85 API integration + 15 client integration.
 | 12 | [Qwen guard prefilter (Qwen3Guard-Gen safety check)](12-qwen-guard-plugin.md) | `plugins/src/builtin/qwen_guard.rs` | 17 | 8 sync + 9 async |
 | 13 | [KV file lock (per-basename save/restore serialization)](13-kv-file-lock.md) | `src/kv_file_lock.rs` | 4 | 4 async |
 
-The module pages catalog 318 of the 410 tests; the remaining 92 (the
+The module pages catalog 325 of the 415 tests; the remaining 90 (the
 `kv_cleanup` chain-eviction + periodic-cleanup, `meta_store`
 in-memory-mirror and `procsample` /proc-parsing lpcache unit tests, the
 `dashboard` and `payload_log` plugin unit tests — none with a dedicated
-module page — plus the 29 `lpcache-config` configurator unit tests and
-1 doctest) run in the same suites and pass under
+module page — plus the 31 `lpcache-config` configurator unit tests, 1
+doctest and 2 ignored doc tests) run in the same suites under
 `cargo test --workspace`.
 
 ## How to run
 
 ```sh
-cargo test --workspace        # full regression suite (396 tests incl. 1 doctest, ~4 s)
-cargo test --lib              # 151 lpcache unit tests only
-cargo test -p lpcache-plugins # 115 plugin library unit tests
-cargo test --test api         # 85 API integration tests
+cargo test --workspace        # full regression suite (413 tests incl. 1 doctest + 2 ignored, ~3 s)
+cargo test --lib              # 163 lpcache unit tests only
+cargo test -p lpcache-plugins # 116 plugin library unit tests
+cargo test --test api         # 87 API integration tests
 cargo test --test client      # 15 client integration tests
-cargo test -p lpcache-config  # 29 configurator unit tests
+cargo test -p lpcache-config  # 31 configurator unit tests
 cargo test <name-substring>   # run a single test by name filter
 cargo clippy --all-targets    # lint gate (expected: 0 warnings)
 ```
@@ -88,14 +88,29 @@ client-disconnect behaviour.
 | KV save skip (`SKIP_SAVE_ON_SELF_RESTORE` / `SKIP_SAVE_SIMILARITY_TH`, Rust-only feature) | `skip_save_on_self_restore_flag` (config), `block_similarity_prefix_share_of_request_blocks` (unit), `self_restore_skips_the_kv_save_by_default` / `skipped_save_writes_no_meta_to_disk_or_store` / `warm_self_restore_skips_save_when_meta_exists` / `warm_self_restore_heals_missing_meta` / `skip_save_similarity_th_skips_high_similarity_extension` / `skip_save_similarity_th_equality_skips` / `skip_save_similarity_th_zero_keeps_always_save` (E2E) |
 | KV-cache pin control (`POST /_control/meta/pin|unpin`, Rust-only feature) | `set_pinned_roundtrip_and_missing_key` / `meta_without_pinned_field_deserializes_unpinned` / `prune_meta_never_removes_pinned_and_excludes_them_from_bound` (unit), `pin_endpoint_protects_entry_from_lru_prune` / `pin_endpoint_rejects_malformed_body` / `dashboard_kv_cache_rows_carry_the_full_key_for_pin_control` (E2E) |
 | Payload-log plugin (`REQUEST_PAYLOAD_DIR` / a `payload_log` spec, Rust-only feature) | `request_payload_dir_env_and_spec` / `request_payload_dir_cli` (config), `load_payload_loggers_zero_one_many` (registry), `payload_log_writes_one_file_per_request` (E2E) |
-**Suite health (2026-11-30).** 396/396 passing, clippy clean, ~4 s wall
+| PD disaggregation (per-backend `role`, `PD_*` flags, Rust-only feature) | `pd_pools_are_role_filtered` / `pd_kv_disabled_backend_excluded_from_its_pool` / `pd_pool_and_shared_nonempty_flags` / `pd_empty_pool_falls_open_to_fused_acquire` / `pd_role_accessor_reports_each_backend` (unit), `pd_disagg_prefills_then_decodes_with_kv_transfer` / `pd_fused_mode_matches_legacy_big_request` (E2E) |
+**Suite health (2026-12-08).** 413/413 passing + 2 ignored, clippy clean, ~3 s wall
 clock. Timing-sensitive tests use explicit delays with bounded 5 s waits.
-On 2026-11-30 the post-request KV save skip, the KV-cache pin control and
+On 2026-12-08 the catalog and the doc set were synced with the
+already-landed PD (prefill/decode) disaggregation: the per-backend
+`role` pools (`prefill` / `decode` / `both`), the `PD_DISAGGREGATION` /
+`PD_DECODE_MODE` / `PD_PREFILL_MAX_TOKENS` flags and the fused fallback
+on every failure added five `slot_manager` unit tests and two E2E tests
+(`pd_disagg_prefills_then_decodes_with_kv_transfer`,
+`pd_fused_mode_matches_legacy_big_request`); the request log gained five
+XLF fields (`lpcache-key-full`, `lpcache-save-sim`, `lpcache-prefill-slot`,
+`lpcache-pd-mode`, `lpcache-kv-transfer-ms` — 41 in the default order)
+and the dashboard PD columns. The same day the configurator
+(`lpcache-config`) was synced with the PD surface — the `[pd]` TOML
+section, the per-backend `role` field and the matching wizard / web /
+CLI entries — adding two unit tests (`pd_section_defaults_keys_and_export`,
+`role_validation_and_export`); the suite stands at 413 passing + 2
+ignored. On 2026-11-30 the post-request KV save skip, the KV-cache pin control and
 the `payload_log` plugin landed. Two save-skip rules limit KV save API
 calls: `SKIP_SAVE_ON_SELF_RESTORE` (default on) skips the save when a
 request successfully restored its own key (the file already holds that
 state; ratio-1.0 prefix matches still save), and `SKIP_SAVE_SIMILARITY_TH`
-(default 0 = off) skips the save of a restored request whose block
+(default 0.85; 0 = off) skips the save of a restored request whose block
 similarity to the restore candidate (`block_similarity` — the shared-block
 prefix's share of the request's blocks) meets or exceeds the threshold; a
 skipped save writes no meta to disk or the store. A warm self-restore
