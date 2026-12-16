@@ -728,7 +728,7 @@ tests:
 | Plugin library units | `plugins/src/` | 116 | `cargo test -p lpcache-plugins --lib` |
 | Proxy integration (end-to-end) | `tests/api.rs` | 87 | `cargo test -p lpcache --test api` |
 | Backend-client integration | `tests/client.rs` | 15 | `cargo test -p lpcache --test client` |
-| Configurator units | `configurator/src/` | 29 | `cargo test -p lpcache-config` |
+| Configurator units | `configurator/src/` | 31 | `cargo test -p lpcache-config` |
 | Plugin doc tests | `plugins/src/` | 3 (1 + 2 ignored) | `cargo test -p lpcache-plugins --doc` |
 
 Everything runs at once with `cargo test --workspace`. Narrow the run with a
@@ -849,9 +849,9 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
   body/options/query (with and without an existing `options` key) and the
   backend factory build/url validation.
 
-### Configurator units — `lpcache-config` (29, `configurator/src/`)
+### Configurator units — `lpcache-config` (31, `configurator/src/`)
 
-- **Template & config model** (`main.rs`, `model.rs`, 10): the default TOML
+- **Template & config model** (`main.rs`, `model.rs`, 12): the default TOML
   template parses and validates, defaults round-trip, dot-key set/get,
   did-you-mean for typos, section keys, validation and value semantics,
   and the per-backend `model_id` all-or-nothing rule (unset everywhere =
