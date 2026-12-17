@@ -14,9 +14,9 @@ use lpcache::coalesce::SingleFlight;
 use lpcache::config::{Cli, Config};
 use lpcache::meta_store::MetaStore;
 use lpcache::plugins::{
-    Dashboard, LlamaBackend, PayloadLogger, PluginSpec, Prefilter, RequestLogger, ResultStore,
-    ensure_builtin, global, load_dashboard, load_payload_loggers, load_prefilters,
-    load_request_loggers,
+    Accounting, Dashboard, LlamaBackend, PayloadLogger, PluginSpec, Prefilter, RequestLogger,
+    ResultStore, ensure_builtin, global, load_accounting, load_dashboard, load_payload_loggers,
+    load_prefilters, load_request_loggers,
 };
 use lpcache::slot_manager::SlotManager;
 use serde_json::json;
@@ -189,6 +189,28 @@ async fn main() {
             d.stats_path()
         );
     }
+    // The optional usage accounting plugin (an `accounting` spec in
+    // `PLUGINS`, or the one synthesized from the `ACCOUNTING_DIR`
+    // setting): when present, every finished request is handed to a
+    // bounded spool queue and appended as one compact JSONL record by a
+    // dedicated writer thread — accounting I/O never blocks the request
+    // path — for the separate `lpcache-accountant` process to aggregate.
+    // A bad spec is a startup error.
+    let accounting: Option<Arc<dyn Accounting>> = match load_accounting(registry, &specs) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("lpcache: failed to load accounting plugin: {e}");
+            std::process::exit(2);
+        }
+    };
+    if let Some(acc) = &accounting {
+        if let Err(e) = acc.prepare() {
+            eprintln!("lpcache: failed to prepare accounting spool: {e}");
+            std::process::exit(2);
+        }
+        acc.start();
+        tracing::info!("accounting enabled: {}", acc.name());
+    }
 
     let port = config.port;
     // One backend client per `BACKENDS` entry, instantiated through the
@@ -228,6 +250,7 @@ async fn main() {
         request_log,
         payload_log,
         dashboard,
+        accounting,
         meta_store,
     };
 

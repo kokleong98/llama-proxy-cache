@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The built-in **`accounting`** plugin: one compact JSONL usage record per
+  finished request (`ACCOUNTING_DIR` / `--accounting-dir`, bounded
+  non-blocking hand-off via `ACCOUNTING_QUEUE_SIZE` /
+  `--accounting-queue-size`, daily `{dir}/accounting-YYYY-MM-DD.jsonl`
+  spool files) and the new **`lpcache-accountant`** workspace crate /
+  binary that consumes the spool out of process (`ingest` one-shot,
+  `tail` daemon, `report` in json/csv/markdown with `--since` day
+  filtering) and maintains the cumulative aggregate snapshot. The spool
+  record carries the full per-request field set the dashboard's
+  recent-requests view shows — KV restore diagnostics (`restored`,
+  `restore_call`, `restore_ms`, `save_ms`, `restore_candidate`,
+  `lcp_ratio`, `save_sim`), the PD fields (`prefill_slot`, `pd_mode`,
+  `kv_transfer_ms`), the generation rate (`gen_tps`) and the proxy
+  process's per-request resource samples (`cpu_ms`, `disk_read_bytes`,
+  `disk_write_bytes`, `ram_bytes`, `peak_ram_bytes`) — and the
+  accountant aggregates the KV-restore outcomes, PD-mode mix, gen-rate
+  percentiles and resource usage per model (json/csv/markdown reports).
+  The configurator's plugin schema accepts `accounting` specs (singleton).
+- The accountant's optional **SQLite / Turso sink**: `ingest`/`tail`
+  accept `--db TARGET` (a local file path, or a `libsql://` / `https://`
+  Turso URL with `--db-token` / `$LIBSQL_AUTH_TOKEN`) to upsert the
+  cumulative aggregates into queryable `model_stats` / `day_stats` /
+  `accountant_meta` tables — whole-row upserts mirroring the JSON
+  snapshot, schema versioned via `accountant_meta`.
 - GitHub Actions CI workflow (`.github/workflows/ci.yml`): rustfmt check,
   clippy (`--workspace --all-targets -- -D warnings`), and the full test
   suite (`cargo test --workspace`) on every push and pull request.

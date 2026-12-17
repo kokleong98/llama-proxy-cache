@@ -422,6 +422,22 @@ fn build() -> Vec<Plugin> {
         .unique()
         .build(),
         plugin(
+            "accounting",
+            "accounting",
+            "usage accounting spool (one compact JSONL record per finished request)",
+            vec![
+                p("dir", "dir", Text)
+                    .def("accounting")
+                    .help("spool dir for the daily accounting-YYYY-MM-DD.jsonl files (relative paths resolve against the proxy's cwd; created at startup)"),
+                p("queue_size", "queue_size", Int)
+                    .def("4096")
+                    .ge(1.0)
+                    .help("bounded hand-off queue capacity (records beyond it are dropped and counted)"),
+            ],
+        )
+        .unique()
+        .build(),
+        plugin(
             "llama",
             "backend",
             "the llama.cpp backend client (created automatically per backend)",
@@ -892,6 +908,7 @@ mod tests {
                 "request_log",
                 "payload_log",
                 "dashboard",
+                "accounting",
                 "llama"
             ]
         );
@@ -1003,6 +1020,8 @@ mod tests {
             e.iter().any(|x| x.contains("only one payload_log")),
             "{e:?}"
         );
+        let e = errs(r#"[{"name":"accounting"},{"name":"accounting"}]"#);
+        assert!(e.iter().any(|x| x.contains("only one accounting")), "{e:?}");
         // payload_log requires dir
         let e = errs(r#"[{"name":"payload_log"}]"#);
         assert!(

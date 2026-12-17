@@ -1,0 +1,23 @@
+[package]
+name = "lpcache-accountant"
+version = "0.1.0"
+edition = "2024"
+description = "Out-of-process usage accountant for lpcache: aggregates the proxy's accounting spool into per-model / per-day reports"
+license = "MIT"
+
+[lib]
+name = "lpcache_accountant"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lpcache-accountant"
+path = "src/main.rs"
+
+[dependencies]
+libsql = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "time"] }
+
+[dev-dependencies]
+tempfile = "3"

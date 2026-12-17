@@ -82,6 +82,14 @@
 //! `{path}/api/stats`) are its internal polling, not proxy traffic — the
 //! middleware skips them, so they are neither written to the request log
 //! nor counted in the dashboard's own statistics.
+//!
+//! The same middleware also feeds the loaded usage accounting plugin (when
+//! one is present — `ACCOUNTING_DIR` / an `accounting` spec in
+//! `PLUGINS`): each finished request is handed to a bounded spool queue
+//! (non-blocking; a full queue drops the record, counted and warned
+//! about) and appended as one compact JSONL record to the daily spool
+//! file by a dedicated writer thread — for the separate
+//! `lpcache-accountant` process to aggregate.
 
 use crate::coalesce::{Flight, SharedOutcome, SingleFlight};
 use crate::config::{Config, PdDecodeMode};
@@ -99,9 +107,9 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use futures::StreamExt;
 use lpcache_plugins::{
-    BackendError, BackendScope, BackendStatus, Dashboard, JsonChat, LiveKv, LlamaBackend,
-    PayloadLogger, Prefilter, PrefilterDecision, PrefilterRequest, ProxyStatus, RequestLogRecord,
-    RequestLogger, RestoreOutcome, ResultStore, format_utc,
+    Accounting, BackendError, BackendScope, BackendStatus, Dashboard, JsonChat, LiveKv,
+    LlamaBackend, PayloadLogger, Prefilter, PrefilterDecision, PrefilterRequest, ProxyStatus,
+    RequestLogRecord, RequestLogger, RestoreOutcome, ResultStore, format_utc,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -147,6 +155,14 @@ pub struct AppState {
     /// its own page/stats routes are excluded (`None` = disabled — the
     /// default).
     pub dashboard: Option<Arc<dyn Dashboard>>,
+    /// Optional usage accounting plugin (the built-in `accounting`
+    /// plugin, loaded from `ACCOUNTING_DIR` / the `PLUGINS` settings):
+    /// every finished request is handed to a bounded spool queue as one
+    /// compact JSONL record and appended to the daily spool file by a
+    /// dedicated writer thread — accounting I/O never blocks or breaks
+    /// request serving (`None` = disabled — the default). A separate
+    /// process (`lpcache-accountant`) aggregates the spool.
+    pub accounting: Option<Arc<dyn Accounting>>,
     /// In-memory mirror of `META_DIR` (see the `meta_store` module): a
     /// write-through cache of the per-key meta files, populated at the
     /// save stage and re-synced from disk at startup and after each
@@ -806,6 +822,7 @@ fn perf_from_outcome(perf: Option<&Arc<Mutex<PerfInner>>>, outcome: &SharedOutco
 struct PendingRequestLog {
     logger: Option<Arc<dyn RequestLogger>>,
     dashboard: Option<Arc<dyn Dashboard>>,
+    accounting: Option<Arc<dyn Accounting>>,
     method: String,
     uri: Option<String>,
     client_ip: Option<String>,
@@ -908,6 +925,19 @@ impl Drop for PendingRequestLog {
                 record.status
             );
         }
+        // The usage accounting (when loaded) gets the same record through
+        // a bounded non-blocking hand-off: a full queue drops the record
+        // (counted and warned about by the plugin) — the request is never
+        // held up by accounting I/O.
+        if let Some(accounting) = &self.accounting
+            && let Err(e) = accounting.record(&record)
+        {
+            tracing::warn!(
+                "accounting_record_fail plugin={} status={:?}: {e}",
+                accounting.name(),
+                record.status
+            );
+        }
     }
 }
 
@@ -918,18 +948,19 @@ fn is_dashboard_own_route(path: &str, d: &dyn Dashboard) -> bool {
     path == d.path() || path == d.stats_path()
 }
 
-/// Request-log / dashboard middleware (active when `AppState::request_log`
-/// and/or `AppState::dashboard` is set): captures the W3C fields of every
+/// Request-log / dashboard / accounting middleware (active when
+/// `AppState::request_log`, `AppState::dashboard` and/or
+/// `AppState::accounting` is set): captures the W3C fields of every
 /// request (method, URI, client IP, user agent, request bytes from
 /// `Content-Length`) plus the process resource counters at request start
 /// (the record's `lpcache-cpu-ms` / `lpcache-disk-*` fields are the delta
 /// against completion), wraps the response body to count the bytes
 /// actually handed to the client, and hands the finished request (see
-/// [`PendingRequestLog`]) to the request logger and/or the dashboard when
-/// the body is done. The dashboard's own routes (its page and stats API)
-/// are skipped: they are not written to the request log and not fed into
-/// the dashboard's aggregates, so the page's polling never inflates the
-/// statistics.
+/// [`PendingRequestLog`]) to the request logger, the dashboard and/or the
+/// accounting spool when the body is done. The dashboard's own routes
+/// (its page and stats API) are skipped: they are not written to the
+/// request log, not fed into the dashboard's aggregates and not recorded
+/// for accounting, so the page's polling never inflates the statistics.
 async fn request_log_middleware(
     State(state): State<AppState>,
     req: Request<Body>,
@@ -937,7 +968,8 @@ async fn request_log_middleware(
 ) -> Response {
     let logger = state.request_log.clone();
     let dashboard = state.dashboard.clone();
-    if logger.is_none() && dashboard.is_none() {
+    let accounting = state.accounting.clone();
+    if logger.is_none() && dashboard.is_none() && accounting.is_none() {
         return next.run(req).await;
     }
     // The dashboard's own routes (the page + the stats API) are its
@@ -984,6 +1016,7 @@ async fn request_log_middleware(
     let pending = PendingRequestLog {
         logger,
         dashboard,
+        accounting,
         method,
         uri,
         client_ip,

@@ -43,13 +43,15 @@ precedence over the built-in defaults. `-h` / `--help` prints the built-in help.
 | `PD_DISAGGREGATION` | `--pd-disaggregation <BOOL>` | `false` | Split **big** requests into two independently-routed tasks: a **prefill** task (a `chat` call bounded to `PD_PREFILL_MAX_TOKENS` that computes the prompt KV, then `action=save`) and a **decode** task (`action=restore` of that KV, then the generating `chat`), each routed over the per-backend `role` pools so the phases can land on different backends. The handoff reuses the existing save/restore contract (a shared `slot_save_path` dir). `false` = the fused single-slot pipeline (the default behaviour). Any prefill failure or empty pool degrades to the fused path — never an error |
 | `PD_DECODE_MODE` | `--pd-decode-mode <MODE>` | `sticky` | Where the decode task runs relative to the prefill: `sticky` (reuse the prefill slot in place when it is `role=both`/KV-capable — no KV transfer — else hand off to a decode slot), `disagg` (always save → release → restore on a separate decode slot) or `fused` (no split — same as `PD_DISAGGREGATION=false`). Case-insensitive; unknown values fall back to `sticky` |
 | `PD_PREFILL_MAX_TOKENS` | `--pd-prefill-max-tokens <N>` | `0` | The prefill task's `max_tokens` bound — llama-server clamps a below-1 bound to one predicted token, so the default `0` computes the prompt KV and discards a single token |
-| `PLUGINS` | `--plugins <JSON>` | — | JSON **array** of plugin specs `[{"name": "...", "params": {...}}]` loaded from the `lpcache-plugins` registry at runtime — built-ins: `keyword`, `qwen_guard`, `result_cache`, `chain`, `llama`, `request_log`, `payload_log`, `dashboard`. Full per-plugin parameter reference: see the **Plugins** subsection below. |
+| `PLUGINS` | `--plugins <JSON>` | — | JSON **array** of plugin specs `[{"name": "...", "params": {...}}]` loaded from the `lpcache-plugins` registry at runtime — built-ins: `keyword`, `qwen_guard`, `result_cache`, `chain`, `llama`, `request_log`, `payload_log`, `dashboard`, `accounting`. Full per-plugin parameter reference: see the **Plugins** subsection below. |
 | `REQUEST_LOG` | `--request-log <BOOL>` | `false` | When true, one [W3C-XLF](https://www.w3.org/TR/xlf-10/) record per **finished** request (successes, errors and client disconnects — the record is written when the response body completes or is dropped) is appended to `REQUEST_LOG_PATH` — the built-in `request_log` plugin |
 | `REQUEST_LOG_PATH` | `--request-log-path <PATH>` | `lpcache-request.log` | Request-log file location; relative paths resolve against the **current working directory**; the parent dir is created at startup |
 | `REQUEST_LOG_MAX_BYTES` | `--request-log-max-bytes <N>` | `10485760` (10 MiB) | Rotation threshold in bytes: the current file is renamed to `<path>.1` and older generations shift upward (`<path>.2`, …); the fresh current file starts with a new XLF header. `0` = no rotation |
 | `REQUEST_LOG_KEEP` | `--request-log-keep <N>` | `5` | Rotated generations retained (the oldest is dropped); `0` = keep them all |
 | `REQUEST_LOG_FIELDS` | `--request-log-fields <LIST>` | all 41 fields | Comma-separated **ordered** subset of the known XLF field names — W3C fields `datetime`, `cs-method`, `cs-uri`, `c-ip`, `cs(User-Agent)`, `cs-bytes`, `cs-time`, `sc-status`, `sc-bytes` plus the lpcache pipeline fields `lpcache-model`, `lpcache-stream`, `lpcache-key`, `lpcache-key-full` (the full 64-hex sha256 — `lpcache-key` the short form), `lpcache-n-words`, `lpcache-is-big`, `lpcache-backend`, `lpcache-slot`, `lpcache-restored`, `lpcache-restore-call`, `lpcache-restore-candidate` (the key the LCP scan picked as the best restore candidate — equals `lpcache-key` on an exact-key repeat, differs on a closest-prefix match), `lpcache-lcp-ratio` (that candidate's LCP ratio, 0..=1, 3 decimals), `lpcache-save-sim` (that candidate's block similarity to the request's own blocks), `lpcache-cache-hit`, `lpcache-coalesced`, `lpcache-reason`, the PD fields `lpcache-prefill-slot` (the slot the prefill task ran on), `lpcache-pd-mode` (`pd` / `sticky` / `fallback`, `-` on the plain fused path) and `lpcache-kv-transfer-ms` (the prefill's KV-save duration — the handoff cost), and the lpcache performance fields `lpcache-prompt-tokens`, `lpcache-completion-tokens`, `lpcache-cached-tokens` (backend `usage` — the last one is the prompt tokens served from the backend's KV cache), `lpcache-prefill-ms`, `lpcache-gen-ms`, `lpcache-prefill-tps`, `lpcache-gen-tps` (backend `timings`) and `lpcache-ttft-ms` (proxy-side time to first token, streaming only), and the lpcache resource fields `lpcache-cpu-ms`, `lpcache-disk-read-bytes`, `lpcache-disk-write-bytes`, `lpcache-ram-bytes`, `lpcache-peak-ram-bytes` (the proxy process's own CPU time and disk I/O during the request, plus its resident memory — `VmRSS`/working set — and peak resident memory — `VmHWM`/peak working set, high-water mark since process start — when the request completed; the CPU/disk values are process-wide counter deltas, so approximate under concurrency, while the memory values are point-in-time gauges; `-` where the platform cannot sample them). Missing values render as `-`; values containing whitespace/quotes are quoted+escaped per XLF. `lpcache-reason` is `-` on success, otherwise the pipeline outcome (`prefilter_reject`, `slot_timeout`, `backend_unreachable`, `backend_error`, `provider_http_<status>`, `provider_non_object`, `coalesce_leader_failed`, `save_failed`). Log I/O failures are swallowed — logging never breaks serving. Caveats: `c-ip` needs a real socket connection (Axum `ConnectInfo`); `cs-bytes` is taken from `Content-Length` (chunked requests without one log `-`) |
 | `REQUEST_PAYLOAD_DIR` | `--request-payload-dir <PATH>` | — | When set, each chat request's **raw payload** (plus its HTTP headers in a paired `.headers` file) is written to unique files in this directory as it arrives — before JSON parsing, prefiltering or backend dispatch, so malformed and rejected requests are captured too: `{dir}/{seq:06}-{timestamp}-{key16}.json` (non-UTF-8 payloads use `.bin`) and `{same base name}.headers` (one `name: value` line per request header, names lowercased, in wire order), where `seq` is a per-process counter, `timestamp` the UTC receive time and `key16` the first 16 hex chars of the request's KV cache key (`nokey` when the payload could not be parsed). Relative paths resolve against the **current working directory**; the directory is created at startup; files are never rotated or deleted by the proxy (payloads and headers may contain sensitive data — prune the directory yourself). A `payload_log` spec in `PLUGINS` takes precedence — the built-in `payload_log` plugin |
+| `ACCOUNTING_DIR` | `--accounting-dir <PATH>` | — | When set, every **finished** request (successes, errors and client disconnects) is appended as one compact JSONL usage record to the daily spool file `{dir}/accounting-YYYY-MM-DD.jsonl` (the day comes from the record's UTC completion timestamp; records without one land in `accounting-unknown.jsonl`): `v` (format version), `ts`, `method`, `uri`, `client_ip`, `status`, `model`, `stream`, `key`/`key_full`, `n_words`, `is_big`, `backend`, `slot`, `restored`, `restore_call`, `restore_ms`, `save_ms`, `restore_candidate`, `lcp_ratio`, `save_sim`, `cache_hit`, `coalesced`, `reason`, `prefill_slot`, `pd_mode`, `kv_transfer_ms`, `request_bytes`, `response_bytes`, `duration_ms`, `ttft_ms`, `gen_tps`, `prompt_tokens`, `completion_tokens`, `cached_tokens`, `cpu_ms`, `disk_read_bytes`, `disk_write_bytes`, `ram_bytes`, `peak_ram_bytes` — missing values omitted. The hand-off is a bounded non-blocking queue (`ACCOUNTING_QUEUE_SIZE`) drained by a dedicated writer thread — request completion never waits on accounting disk I/O; a full queue drops the record (counted and warned). Relative paths resolve against the **current working directory**; the directory is created at startup. The spool is consumed **out of process** by the separate `lpcache-accountant` binary (`ingest`/`tail`/`report` modes) — the proxy never aggregates it. A `accounting` spec in `PLUGINS` takes precedence — the built-in `accounting` plugin |
+| `ACCOUNTING_QUEUE_SIZE` | `--accounting-queue-size <N>` | `4096` | Bounded hand-off queue capacity of the accounting spool. Must be `>= 1` (`0`/invalid fall back to the default with a warning); records beyond the capacity are dropped and counted — accounting never blocks or breaks request serving |
 | `PREFILTER_BLOCKLIST` | `--prefilter-blocklist <LIST>` | — | **Legacy** (synthesized into a `keyword` plugin when `PLUGINS` is unset). Comma-separated keywords (surrounding whitespace ignored, empty entries dropped). When set, requests whose message contents (string content or text content parts) contain any keyword are **rejected with `400` before any slot/backend work** — no slot is acquired, no KV cache is restored/saved, no meta file is written, and the request never joins a coalescing group. Unset/blank = no prefilter |
 | `PREFILTER_CASE_INSENSITIVE` | `--prefilter-case-insensitive <BOOL>` | `true` | **Legacy**: prefilter keyword matching is case-insensitive |
 | `PREFILTER_RESULT_CACHE_DIR` | `--prefilter-result-cache-dir <PATH>` | — | **Legacy** (synthesized into a `result_cache` plugin when `PLUGINS` is unset). The **cache-result path** (dir holding one `{lowercase(model_id)}_{key}.json` per request KV cache key). When set, the result-cache prefilter answers fresh (non-expired) same-key requests with a previously cached backend result **before any slot/backend work** — no slot, no restore/save, no meta file, no coalescing group; fresh non-streaming 200 JSON results are stored under the key after the backend call; streaming requests are never served from the cache. Unset/blank = disabled |
@@ -109,12 +111,16 @@ Rules:
   over `REQUEST_PAYLOAD_DIR` the same way; when `PLUGINS` has **no**
   `payload_log` spec and `REQUEST_PAYLOAD_DIR` is set, a `payload_log` spec is
   synthesized from it and appended.
+- **Usage accounting:** an `accounting` **spec** in `PLUGINS` takes precedence
+  over `ACCOUNTING_DIR` the same way; when `PLUGINS` has **no**
+  `accounting` spec and `ACCOUNTING_DIR` is set, an `accounting` spec is
+  synthesized from it and appended.
 - The **`llama` backend client is not selected here**: one built-in `llama`
   plugin client is created per backend from `BACKENDS` / `LLAMA_URL`,
   `LLAMA_API_KEY` and `REQUEST_TIMEOUT`. It is listed below for reference and
   for embedded use, where a `llama` spec can be loaded explicitly.
-- At most **one** `request_log`, one `payload_log` and one `dashboard`
-  plugin may be configured.
+- At most **one** `request_log`, one `payload_log`, one `dashboard` and one
+  `accounting` plugin may be configured.
 - Invalid specs are **startup errors** — the proxy prints the offending entry
   and exits with code 2 before binding its port; per-plugin validation rules
   and the exact error-message formats are documented in
@@ -317,6 +323,37 @@ lpcache --plugins '[
 ```
 
 ---
+
+#### `accounting` — usage accounting spool
+
+Appends one compact JSONL record per **finished** request (successes,
+errors and client disconnects — the same records the request logger
+receives) to the day's spool file `{dir}/accounting-YYYY-MM-DD.jsonl`
+(the day comes from the record's UTC completion timestamp; records
+without one land in `accounting-unknown.jsonl`): `v` (format version),
+`ts`, `method`, `uri`, `client_ip`, `status`, `model`, `stream`,
+`key`/`key_full`, `n_words`, `is_big`, `backend`, `slot`, `restored`,
+`restore_call`, `restore_ms`, `save_ms`, `restore_candidate`,
+`lcp_ratio`, `save_sim`, `cache_hit`, `coalesced`, `reason`,
+`prefill_slot`, `pd_mode`, `kv_transfer_ms`, `request_bytes`,
+`response_bytes`, `duration_ms`, `ttft_ms`, `gen_tps`, `prompt_tokens`,
+`completion_tokens`, `cached_tokens`, `cpu_ms`, `disk_read_bytes`,
+`disk_write_bytes`, `ram_bytes`, `peak_ram_bytes` — missing values
+omitted. The record carries the full per-request field set the
+dashboard's recent-requests view shows (plus the HTTP identity fields,
+the word count, the full cache key and the record version). The hand-off
+is a bounded non-blocking queue drained by a dedicated writer thread
+(request completion never waits on accounting disk I/O; a full queue
+drops the record, counted and warned); the spool is consumed **out of
+process** by the separate `lpcache-accountant` binary (`ingest`/`tail`/
+`report` modes). Relative paths resolve against the **current working
+directory**; the directory is created at startup. At most one
+`accounting` plugin.
+
+| Param | Default | Meaning |
+|---|---|---|
+| `dir` | `accounting` | The spool directory (created at startup; relative paths resolve against the **current working directory**). Blank = startup error |
+| `queue_size` | `4096` | Bounded hand-off queue capacity (>= 1; `0` = startup error — the `ACCOUNTING_QUEUE_SIZE` env/CLI value falls back to the default with a warning) |
 
 ## 2. Matching llama-server flags
 

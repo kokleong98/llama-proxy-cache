@@ -45,9 +45,9 @@ transparently manages their slot KV caches:
   `key_affinity` routing, per-slot last-KV tracking, LRU pruning,
   model-aware routing, save retries, drain/resume.
 - **Never break serving**: every observability/adapter side-channel
-  (logging, result store, dashboard, payload log) swallows its own
-  failures; a cache miss or restore failure degrades to the un-cached
-  path, not an error.
+  (logging, result store, dashboard, payload log, accounting) swallows
+  its own failures; a cache miss or restore failure degrades to the
+  un-cached path, not an error.
 
 **Non-goals.** No token-level cache alignment (hashing is word-based, see
 §11), no multi-tenant isolation, no auth/authn of its own, no shared
@@ -80,25 +80,29 @@ parameters.
         {slot_save_path}/{model}_{key}   (KV cache files, per backend)
 
         on the proxy host:  META_DIR/{model}_{key}.meta.json (block-hash fingerprints)
-                            result cache dir, request log, payload dir, dashboard
+                            result cache dir, request log, payload dir, dashboard,
+                            accounting spool
 ```
 
 Side channels: the **meta directory** (proxy-local) fingerprints saved KV
 prefixes; the **slot-save directories** (per backend, possibly remote)
-hold the actual KV files; result cache / logs / dashboard are plugin
-side-channels. The dashboard's own page/stats routes are internal polling
-and are excluded from the request log and from the dashboard's own
-aggregates.
+hold the actual KV files; result cache / logs / dashboard / accounting
+spool are plugin side-channels. The dashboard's own page/stats routes are
+internal polling and are excluded from the request log, the dashboard's
+own aggregates and the accounting spool; the accounting spool itself is
+never aggregated by the proxy — the separate `lpcache-accountant` binary
+consumes it out of process.
 
 ## 3. Workspace layout
 
-Cargo workspace, three crates:
+Cargo workspace, four crates:
 
 | Crate | Binaries / lib | Responsibility |
 |---|---|---|
 | `lpcache` (`src/`) | `lpcache` bin + lib | The proxy: HTTP layer, caching pipeline, slot management, config |
 | `lpcache-plugins` (`plugins/`) | `lpcache_plugins` lib | Adapter API traits, built-in plugins, name-based registry |
 | `lpcache-config` (`configurator/`) | `lpcache-config` bin | CLI wizard + web UI that builds/validates/exports configuration |
+| `lpcache-accountant` (`accountant/`) | `lpcache-accountant` bin + lib | Out-of-process usage accountant: consumes the accounting spool (`ingest` / `tail` / `report`), maintains the aggregate snapshot, renders reports |
 
 `lpcache` modules (the Python original maps 1:1 — see `src/lib.rs`):
 
@@ -193,7 +197,8 @@ implements it; `GET /v1/models` and the `/_control/*` endpoints bypass it):
  ⑩ slot release (RAII SlotGuard drop). When the response body completes
       (or the client went away), the attached PendingRequestLog's Drop
       finalizes: end proc sample → RequestLogRecord → request_log.log +
-      dashboard.record (one record per finished request, success or not)
+      dashboard.record + accounting spool (one record per finished
+      request, success or not)
 ```
 
 Key invariants:
@@ -210,7 +215,9 @@ Key invariants:
 - **Logging never breaks serving** — the payload write runs on the
   blocking pool; the XLF record is written synchronously from the
   response body's `Drop` (the only hook a disappearing body offers);
-  dashboard updates are in-memory. All failures are warned and
+  dashboard updates are in-memory; accounting records go through a
+  bounded non-blocking hand-off queue drained by a writer thread (a full
+  queue drops records, counted and warned). All failures are warned and
   swallowed.
 - **PD splitting never breaks serving** — with `PD_DISAGGREGATION` on, a
   big request is first handed to a **prefill task** (a bounded `chat`
@@ -227,7 +234,8 @@ Key invariants:
   `Vec<Arc<dyn LlamaBackend>>` clients (one per backend),
   `Arc<SlotManager>`, `Arc<SingleFlight>`, and the optional plugin
   instances — `prefilter`, `result_store`, `request_log`, `payload_log`,
-  `dashboard` (each `None` = that feature disabled, the default).
+  `dashboard`, `accounting` (each `None` = that feature disabled, the
+  default).
 - Routes: `GET /v1/models`, `POST /v1/chat/completions`, the operator
   `POST /_control/backends/{index}/drain|resume` (always mounted, 404 on
   out-of-range index) and `POST /_control/meta/pin|unpin` (pin/unpin a
@@ -506,6 +514,7 @@ loadable from `PLUGINS` like any built-in.
 | `RequestLogger` | ⑩ | `prepare()` + synchronous `log(&RequestLogRecord)` — the record is written from the response body's `Drop` (the only hook a disappearing body offers); failures swallowed |
 | `PayloadLogger` | ① | `prepare()` + `log_payload(key, payload, headers)` on raw arrival, before parsing (runs on the blocking pool) |
 | `Dashboard` | ⑩ + routes | `record(&RequestLogRecord)` for aggregates + serves its page/`api/stats` (routes excluded from log/stats) |
+| `Accounting` | ⑩ | `prepare()` + `start()` (writer thread) + non-blocking `record(&RequestLogRecord)` — appends one compact JSONL usage record per finished request to the daily spool file (`{dir}/accounting-YYYY-MM-DD.jsonl`); bounded queue, full queue drops (counted, warned); consumed out of process by `lpcache-accountant` |
 
 Shared data types: `PrefilterRequest` (parsed body, messages, model,
 backend model id, stream flag, key, word count, is_big, headers),
@@ -519,13 +528,14 @@ backend model id, stream flag, key, word count, is_big, headers),
 - A `PluginSpec { name, params: Value }`; the `PLUGINS` value is a JSON
   array of specs. `Registry::register(name, factory)` adds a
   name → `PluginFactory` mapping; `Registry::with_builtins()` / the
-  process-global registry preload the eight built-ins: `keyword`,
+  process-global registry preload the nine built-ins: `keyword`,
   `qwen_guard`, `result_cache`, `chain` (prefilters), `llama` (backend
-  client), `request_log`, `payload_log`, `dashboard`.
+  client), `request_log`, `payload_log`, `dashboard`, `accounting`.
 - Loaders: `load_prefilters` (specs in config order; multiple prefilters
   are wrapped in a `chain` — first non-`Accept` wins; a `chain` spec can
   also nest explicitly), `load_request_loggers` /
-  `load_payload_loggers` / `load_dashboard` (at most one each).
+  `load_payload_loggers` / `load_dashboard` / `load_accounting` (at most
+  one each).
 - **Invalid specs are startup errors**: the proxy prints the offending
   entry and exits (code 2) before binding its port — parameter
   validation rules and error formats are in PLUGINS.md §2.5.
@@ -533,8 +543,9 @@ backend model id, stream flag, key, word count, is_big, headers),
   `PREFILTER_BLOCKLIST` → a `keyword` spec, `PREFILTER_RESULT_CACHE_DIR`
   → a `result_cache` spec, `REQUEST_LOG=true` → a `request_log` spec
   from the `REQUEST_LOG_*` values, `REQUEST_PAYLOAD_DIR` → a
-  `payload_log` spec. With `PLUGINS` set, the specs are used as-is and
-  the corresponding legacy variables are ignored (per-slot precedence).
+  `payload_log` spec, `ACCOUNTING_DIR` → an `accounting` spec. With
+  `PLUGINS` set, the specs are used as-is and the corresponding legacy
+  variables are ignored (per-slot precedence).
 
 ### 7.3 Wiring in `main`
 
@@ -543,10 +554,11 @@ default), validates backends (all-or-nothing `model_id`), loads the
 plugin specs through the registry, constructs one `LlamaBackend` per
 `BACKENDS` entry from the standard config (URL, API key, timeout — the
 `llama` client is not selected via `PLUGINS`), calls
-`ResultStore::prepare`, then builds `AppState` and serves with
-`axum::serve`. The `lpcache-config` configurator reuses the same
-`Config` and registry (for its plugin schema and validation) to build,
-validate, and export configurations without running the proxy.
+`ResultStore::prepare`, calls `prepare` (+ `start` for accounting, which
+spawns its writer thread) on the loaded adapters, then builds `AppState`
+and serves with `axum::serve`. The `lpcache-config` configurator reuses
+the same `Config` and registry (for its plugin schema and validation) to
+build, validate, and export configurations without running the proxy.
 
 ## 8. Failure & resilience model
 

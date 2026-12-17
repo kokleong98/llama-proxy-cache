@@ -25,16 +25,17 @@
 //! - [`api`] — the adapter traits and shared types: [`Prefilter`] (request
 //!   prefilter), [`ResultStore`] (storage of fresh backend results),
 //!   [`PostCleanup`] (post-serve cleanup), [`LlamaBackend`] (the
-//!   llama.cpp backend HTTP adapter) and [`RequestLogger`] (per-request
-//!   log records, W3C-XLF style).
+//!   llama.cpp backend HTTP adapter), [`RequestLogger`] (per-request log
+//!   records, W3C-XLF style) and [`Accounting`] (non-blocking usage
+//!   accounting spool).
 //! - [`registry`] — `PluginSpec`, `PluginFactory`, the [`Registry`], the
 //!   process-wide [`global`] registry ([`ensure_builtin`] registers the
 //!   built-ins into it) and the loaders ([`load_prefilters`],
-//!   [`load_request_loggers`], [`load_payload_loggers`],
-//!   [`load_dashboard`]).
+//!   [`load_request_loggers`], [`load_payload_loggers`], [`load_dashboard`],
+//!   [`load_accounting`]).
 //! - [`builtin`] — the built-in plugins: `keyword`, `chain`,
-//!   `result_cache`, `llama`, `request_log`, `payload_log` and
-//!   `dashboard`, each with a JSON-parameter factory.
+//!   `result_cache`, `llama`, `request_log`, `payload_log`, `dashboard`
+//!   and `accounting`, each with a JSON-parameter factory.
 //!
 //! ## Writing a custom plugin
 //!
@@ -67,16 +68,17 @@ pub mod builtin;
 pub mod registry;
 
 pub use api::{
-    BackendBreaker, BackendError, BackendScope, BackendStatus, Dashboard, JsonChat, LiveKv,
-    LlamaBackend, PayloadLogger, PostCleanup, Prefilter, PrefilterDecision, PrefilterRequest,
-    ProxyStatus, RequestLogRecord, RequestLogger, RestoreOutcome, ResultStore, SlotStatus,
-    StreamChat, format_utc,
+    Accounting, BackendBreaker, BackendError, BackendScope, BackendStatus, Dashboard, JsonChat,
+    LiveKv, LlamaBackend, PayloadLogger, PostCleanup, Prefilter, PrefilterDecision,
+    PrefilterRequest, ProxyStatus, RequestLogRecord, RequestLogger, RestoreOutcome, ResultStore,
+    SlotStatus, StreamChat, format_utc,
 };
+pub use builtin::accounting::AccountingSpool;
 pub use builtin::dashboard::DashboardPlugin;
 pub use builtin::llama::LlamaClient;
 pub use builtin::payload_log::PayloadLog;
 pub use builtin::request_log::RequestLog;
 pub use registry::{
-    PluginError, PluginSpec, Registry, ensure_builtin, global, load_dashboard,
+    PluginError, PluginSpec, Registry, ensure_builtin, global, load_accounting, load_dashboard,
     load_payload_loggers, load_prefilters, load_request_loggers,
 };
