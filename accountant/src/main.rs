@@ -8,6 +8,7 @@
 //! lpcache-accountant ingest --spool DIR [--out FILE] [--state FILE]
 //! lpcache-accountant tail   --spool DIR [--interval-secs N] [--out FILE] [--state FILE]
 //! lpcache-accountant report --spool DIR [--format json|csv|markdown] [--since YYYY-MM-DD] [--out FILE]
+//! lpcache-accountant retain --db TARGET [--db-token TOKEN] (--days N | --before YYYY-MM-DD)
 //! ```
 //!
 //! Defaults: `--out <spool>/aggregate.json` (ingest/tail),
@@ -20,13 +21,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const USAGE: &str = "\
 usage:
   lpcache-accountant ingest --spool DIR [--out FILE] [--state FILE]
-      [--db TARGET] [--db-token TOKEN]
+      [--db TARGET] [--db-token TOKEN] [--retain-days N]
       consume the spool bytes not yet consumed (per the state file), merge
       them into the snapshot and write both (cron-friendly one-shot); with
       --db, also upsert the aggregates into a SQLite/Turso database
   lpcache-accountant tail --spool DIR [--interval-secs N] [--out FILE]
-      [--state FILE] [--db TARGET] [--db-token TOKEN]
+      [--state FILE] [--db TARGET] [--db-token TOKEN] [--retain-days N]
       daemon: consume + snapshot every N seconds (default 5); --db as above
+  lpcache-accountant retain --db TARGET [--db-token TOKEN]
+      (--days N | --before YYYY-MM-DD)
+      drop whole per-day request tables older than the cutoff (--days N
+      keeps the newest N days including today); the spool files are untouched
   lpcache-accountant report --spool DIR [--format json|csv|markdown] [--since YYYY-MM-DD] [--out FILE]
       re-aggregate the whole spool from scratch and render it (stdout by default)
 
@@ -51,6 +56,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "ingest" => cmd_ingest(&args[1..]),
         "tail" => cmd_tail(&args[1..]),
         "report" => cmd_report(&args[1..]),
+        "retain" => cmd_retain(&args[1..]),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
             Ok(())
@@ -71,6 +77,8 @@ struct Flags {
     since: Option<String>,
     db: Option<String>,
     db_token: Option<String>,
+    retain_days: Option<u64>,
+    retain_before: Option<String>,
 }
 
 /// Scan `--flag value` / `--flag=value` pairs (the mode word is already
@@ -109,6 +117,20 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             "--since" => f.since = Some(value),
             "--db" => f.db = Some(value),
             "--db-token" => f.db_token = Some(value),
+            "--retain-days" => {
+                f.retain_days = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--retain-days: invalid number {value:?}"))?,
+                )
+            }
+            // `retain`'s spelling of the same cutoff.
+            "--days" => {
+                f.retain_days = Some(
+                    value.parse().map_err(|_| format!("--days: invalid number {value:?}"))?,
+                )
+            }
+            "--before" => f.retain_before = Some(value),
             other => return Err(format!("unknown option {other:?}\n{USAGE}")),
         }
         i += 1;
@@ -167,6 +189,38 @@ fn db_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| format!("build db runtime: {e}"))
 }
 
+/// `retain --db TARGET [--days N | --before YYYY-MM-DD]`: prune
+/// `request_records` rows older than the cutoff — retention for the
+/// day-partitioned request log (the spool files are untouched).
+fn cmd_retain(args: &[String]) -> Result<(), String> {
+    let f = parse_flags(args)?;
+    let Some(spec) = f.db.as_deref() else {
+        return Err(format!("--db TARGET is required\n{USAGE}"));
+    };
+    let cutoff = match (f.retain_days, f.retain_before.as_deref()) {
+        (Some(n), None) => {
+            let today = lpcache_accountant::utc_day(now_unix() as u64);
+            lpcache_accountant::day_minus_days(&today, n.saturating_sub(1))?
+        }
+        (None, Some(b)) => {
+            if !lpcache_accountant::valid_calendar_day(b) {
+                return Err(format!("--before: not a real YYYY-MM-DD day {b:?}\n{USAGE}"));
+            }
+            b.to_string()
+        }
+        _ => {
+            return Err(format!(
+                "retain needs exactly one of --days N / --before YYYY-MM-DD\n{USAGE}"
+            ))
+        }
+    };
+    let rt = db_runtime()?;
+    let db = rt.block_on(lpcache_accountant::db::Db::open(spec, f.db_token.as_deref()))?;
+    let pruned = rt.block_on(db.retain_request_records(&cutoff))?;
+    println!("db: pruned {pruned} request record row(s) with day < {cutoff} -> {spec}");
+    Ok(())
+}
+
 fn cmd_ingest(args: &[String]) -> Result<(), String> {
     let f = parse_flags(args)?;
     let spool = require_spool(&f)?;
@@ -174,7 +228,8 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
     let state_path = state_path(&f, &spool);
     let mut state = lpcache_accountant::load_state(&state_path)?;
     let mut agg = load_prev_snapshot(&out);
-    let stats = lpcache_accountant::consume(&spool, &mut state, &mut agg)?;
+    let mut rows = Vec::new();
+    let stats = lpcache_accountant::consume_with_rows(&spool, &mut state, &mut agg, &mut rows)?;
     lpcache_accountant::save_state(&state_path, &state)?;
     lpcache_accountant::save_snapshot(&out, &agg)?;
     println!(
@@ -192,11 +247,21 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
             f.db_token.as_deref(),
         ))?;
         rt.block_on(db.upsert_aggregates(&agg, now_unix()))?;
+        rt.block_on(db.upsert_request_records(&rows))?;
         println!(
-            "db: upserted {} model row(s) + {} day row(s) -> {spec}",
+            "db: upserted {} model row(s) + {} day row(s) + {} request row(s) -> {spec}",
             agg.by_model.len(),
-            agg.by_day.len()
+            agg.by_day.len(),
+            rows.len()
         );
+        if let Some(n) = f.retain_days {
+            let cutoff = lpcache_accountant::day_minus_days(
+                &lpcache_accountant::utc_day(now_unix() as u64),
+                n.saturating_sub(1),
+            )?;
+            let pruned = rt.block_on(db.retain_request_records(&cutoff))?;
+            println!("db: pruned {pruned} request record row(s) with day < {cutoff}");
+        }
     }
     Ok(())
 }
@@ -232,7 +297,8 @@ fn cmd_tail(args: &[String]) -> Result<(), String> {
     }
     let mut missing = 0u64;
     loop {
-        match lpcache_accountant::consume(&spool, &mut state, &mut agg) {
+        let mut rows = Vec::new();
+        match lpcache_accountant::consume_with_rows(&spool, &mut state, &mut agg, &mut rows) {
             Ok(stats) => {
                 missing = 0;
                 if stats.records > 0 || stats.bad_lines > 0 {
@@ -249,10 +315,27 @@ fn cmd_tail(args: &[String]) -> Result<(), String> {
                 if let Err(e) = lpcache_accountant::save_snapshot(&out, &agg) {
                     eprintln!("lpcache-accountant: {e}");
                 }
-                if let (Some(rt), Some(db)) = (db_rt.as_mut(), db.as_mut())
-                    && let Err(e) = rt.block_on(db.upsert_aggregates(&agg, now_unix()))
-                {
-                    eprintln!("lpcache-accountant: db: {e}");
+                if let (Some(rt), Some(db)) = (db_rt.as_mut(), db.as_mut()) {
+                    if let Err(e) = rt.block_on(db.upsert_aggregates(&agg, now_unix())) {
+                        eprintln!("lpcache-accountant: db: {e}");
+                    }
+                    if let Err(e) = rt.block_on(db.upsert_request_records(&rows)) {
+                        eprintln!("lpcache-accountant: db: {e}");
+                    }
+                    if let Some(n) = f.retain_days
+                        && let Ok(cutoff) = lpcache_accountant::day_minus_days(
+                            &lpcache_accountant::utc_day(now_unix() as u64),
+                            n.saturating_sub(1),
+                        )
+                    {
+                        match rt.block_on(db.retain_request_records(&cutoff)) {
+                            Ok(0) => {}
+                            Ok(pruned) => println!(
+                                "tail: pruned {pruned} request record row(s) with day < {cutoff}"
+                            ),
+                            Err(e) => eprintln!("lpcache-accountant: db: {e}"),
+                        }
+                    }
                 }
             }
             // The spool dir may not exist yet (the proxy has not started):

@@ -159,6 +159,7 @@ footer { color:var(--dim); font-size:11px; text-align:center; padding:0 0 18px; 
     <div class="card"><div class="lbl">success</div><div class="v" id="c-succ-v">&ndash;</div><div class="s" id="c-succ-s"></div></div>
     <div class="card"><div class="lbl">cache hits</div><div class="v" id="c-hit-v">&ndash;</div><div class="s" id="c-hit-s"></div></div>
     <div class="card"><div class="lbl">kv restores</div><div class="v" id="c-rest-v">&ndash;</div><div class="s" id="c-rest-s"></div></div>
+    <div class="card"><div class="lbl">tenants</div><div class="v" id="c-ten-v">&ndash;</div><div class="s" id="c-ten-s">caller identities</div></div>
     <div class="card"><div class="lbl">slots in flight</div><div class="v" id="c-slot-v">&ndash;</div><div class="s" id="c-slot-s"></div></div>
     <div class="card"><div class="lbl">coalesced groups</div><div class="v" id="c-grp-v">&ndash;</div><div class="s" id="c-grp-s"></div></div>
     <div class="card"><div class="lbl">request rate</div><div class="v" id="c-rate-v">&ndash;</div><div class="s" id="c-rate-s">req/s &middot; window avg</div></div>
@@ -689,6 +690,8 @@ function render(d){
   card("c-succ", pct(c.success_rate), "errors "+fmtN(c.client_errors+c.server_errors));
   card("c-hit", pct(c.cache_hit_rate), "hits "+fmtN(c.cache_hits)+" of "+fmtN(c.total));
   card("c-rest", fmtN(c.restored), "cached tokens "+fmtN(c.tokens.cached));
+  const tenants = Object.entries(c.by_tenant||{}).sort((a,b)=>(b[1]-a[1])||(a[0]<b[0]?-1:1));
+  card("c-ten", tenants.length?String(tenants.length):"0", tenants.length?tenants.map(([k,v])=>esc(k)+" \u00d7"+fmtN(v)).slice(0,3).join(" \u00b7 "):"no identity data");
   card("c-slot", p.in_flight+" / "+p.total_slots, "held / total slots");
   card("c-grp", p.active_groups, "coalesce "+(p.coalesce_requests?"on":"off")+" \u00b7 followers "+fmtN(c.coalesced_followers));
   const rps = ranged ? c.total/secs : s.req_per_sec;
@@ -777,7 +780,7 @@ function render(d){
   if(ranged) rows = rows.filter(r=>r.ts >= (d.range.since==null ? 0 : d.range.since));
   if(!rows.length){ $("recent").innerHTML = '<div class="empty">no finished requests yet</div>'; }
   else {
-    let rt = "<table><tr><th>time</th><th>status</th><th>backend / slot</th><th>duration</th><th>model</th><th>key</th><th>pd</th><th>restore</th><th>restore ms</th><th>save ms</th><th>flags</th><th>tokens (prompt/compl/cached)</th><th>ttft</th><th>gen tps</th><th>cpu</th><th>disk r/w (MB)</th><th>ram (MB)</th><th>note</th></tr>";
+    let rt = "<table><tr><th>time</th><th>status</th><th>backend / slot</th><th>duration</th><th>model</th><th>tenant</th><th>key</th><th>pd</th><th>restore</th><th>restore ms</th><th>save ms</th><th>flags</th><th>tokens (prompt/compl/cached)</th><th>ttft</th><th>gen tps</th><th>cpu</th><th>disk r/w (MB)</th><th>ram (MB)</th><th>note</th></tr>";
     rows.forEach(r=>{
       const flags = [];
       if(r.cache_hit) flags.push('<span class="badge b-acc">cache</span>');
@@ -821,7 +824,7 @@ function render(d){
       // fallback), the slot that ran the prefill task and the KV save
       // handoff duration — missing for requests PD did not serve.
       const pdc = r.pd_mode ? r.pd_mode+(r.prefill_slot!=null?" · pf"+r.prefill_slot:"")+(r.kv_transfer_ms!=null?" · "+r.kv_transfer_ms.toFixed(1)+" ms":"") : "–";
-      rt += "<tr><td>"+when+"</td><td>"+statusBadge(r.status)+"</td><td>"+(r.backend==null&&r.slot==null?"\u2013":(r.backend==null?"\u2013":r.backend)+" / "+(r.slot==null?"\u2013":r.slot))+"</td><td>"+fmtDur(r.duration_secs)+"</td><td>"+esc(r.model)+"</td><td>"+(r.key?esc(r.key):"\u2013")+"</td><td>"+pdc+"</td><td>"+rst+"</td><td>"+rsm+"</td><td>"+svms+"</td><td>"+flags.join(" ")+"</td><td>"+toks+"</td><td>"+(r.ttft_ms!=null?Math.round(r.ttft_ms)+" ms":"\u2013")+"</td><td>"+(r.gen_tps!=null?r.gen_tps.toFixed(1):"\u2013")+"</td><td>"+cpu+"</td><td>"+diow+"</td><td>"+ram+"</td><td>"+(r.reason?esc(r.reason):"")+"</td></tr>";
+      rt += "<tr><td>"+when+"</td><td>"+statusBadge(r.status)+"</td><td>"+(r.backend==null&&r.slot==null?"\u2013":(r.backend==null?"\u2013":r.backend)+" / "+(r.slot==null?"\u2013":r.slot))+"</td><td>"+fmtDur(r.duration_secs)+"</td><td>"+esc(r.model)+"</td><td>"+esc(r.tenant)+"</td><td>"+(r.key?esc(r.key):"\u2013")+"</td><td>"+pdc+"</td><td>"+rst+"</td><td>"+rsm+"</td><td>"+svms+"</td><td>"+flags.join(" ")+"</td><td>"+toks+"</td><td>"+(r.ttft_ms!=null?Math.round(r.ttft_ms)+" ms":"\u2013")+"</td><td>"+(r.gen_tps!=null?r.gen_tps.toFixed(1):"\u2013")+"</td><td>"+cpu+"</td><td>"+diow+"</td><td>"+ram+"</td><td>"+(r.reason?esc(r.reason):"")+"</td></tr>";
     });
     rt += "</table>";
     $("recent").innerHTML = rt;

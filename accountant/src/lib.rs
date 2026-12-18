@@ -29,7 +29,9 @@
 //! `LIBSQL_AUTH_TOKEN` env var). The spool stays the source of truth; the
 //! database is a queryable write-through copy of the same numbers the JSON
 //! snapshot holds (`model_stats` / `day_stats` / `accountant_meta` tables —
-//! whole-row upserts, schema versioned in `accountant_meta`). See [`db`].
+//! whole-row upserts — plus a `request_records` table with one row per
+//! finished request, keyed by spool position so re-ingests never duplicate).
+//! Schema versioned in `accountant_meta`. See [`db`].
 //!
 //! Dependencies: serde/serde_json for the engine, libsql (with a minimal
 //! tokio current-thread runtime) for the optional `--db` sink — still a
@@ -59,6 +61,8 @@ pub struct SpoolRecord {
     pub uri: Option<String>,
     #[serde(default)]
     pub client_ip: Option<String>,
+    #[serde(default)]
+    pub tenant: Option<String>,
     #[serde(default)]
     pub status: Option<u16>,
     #[serde(default)]
@@ -129,6 +133,24 @@ pub struct SpoolRecord {
     pub ram_bytes: Option<u64>,
     #[serde(default)]
     pub peak_ram_bytes: Option<u64>,
+}
+
+/// One finished request as carried to the DB sink: the immutable spool
+/// position that identifies the record (file + inode + line-start byte
+/// offset) plus every record field. The spool is append-only, so a position
+/// pins exactly one record; re-ingesting it is a no-op downstream.
+#[derive(Debug, Clone)]
+pub struct RequestRow {
+    /// Spool file name (`accounting-YYYY-MM-DD.jsonl`).
+    pub spool_file: String,
+    /// The file's inode at consume time (rotation/replacement changes it).
+    pub spool_inode: u64,
+    /// Byte offset of the record's line start within the file.
+    pub spool_offset: u64,
+    /// The spool day of the file (`YYYY-MM-DD` or `unknown`).
+    pub day: String,
+    /// The parsed record.
+    pub rec: SpoolRecord,
 }
 
 /// Log2 quarter-octave histogram for latency percentiles: bucket `b`
@@ -520,6 +542,68 @@ pub fn valid_day(s: &str) -> bool {
         })
 }
 
+/// Days since the Unix epoch for a civil date (Howard Hinnant's
+/// `days_from_civil`; no date crate needed for the retention cutoffs).
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The civil `(year, month, day)` for a day count since the Unix epoch
+/// (inverse of [`days_from_civil`]).
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// The UTC `YYYY-MM-DD` day of a Unix timestamp.
+pub fn utc_day(ts: u64) -> String {
+    let (y, m, d) = civil_from_days(ts as i64 / 86_400);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// `true` when `s` is both shaped like `YYYY-MM-DD` and a real calendar
+/// day (month 1-12, day within that month/year, leap years included) —
+/// verified by round-tripping through the day count.
+pub fn valid_calendar_day(s: &str) -> bool {
+    if !valid_day(s) {
+        return false;
+    }
+    let (Ok(y), Ok(m), Ok(d)) = (
+        s[0..4].parse::<i64>(),
+        s[5..7].parse::<i64>(),
+        s[8..10].parse::<i64>(),
+    ) else {
+        return false;
+    };
+    civil_from_days(days_from_civil(y, m, d)) == (y, m, d)
+}
+
+/// `day` minus `n` days, as `YYYY-MM-DD` (wraps months/years correctly;
+/// leap days included).
+pub fn day_minus_days(day: &str, n: u64) -> Result<String, String> {
+    if !valid_calendar_day(day) {
+        return Err(format!("not a real YYYY-MM-DD day: {day:?}"));
+    }
+    let y: i64 = day[0..4].parse().map_err(|e| format!("parse year of {day:?}: {e}"))?;
+    let m: i64 = day[5..7].parse().map_err(|e| format!("parse month of {day:?}: {e}"))?;
+    let d: i64 = day[8..10].parse().map_err(|e| format!("parse day of {day:?}: {e}"))?;
+    let (y, m, d) = civil_from_days(days_from_civil(y, m, d) - n as i64);
+    Ok(format!("{y:04}-{m:02}-{d:02}"))
+}
+
 /// Read one file from byte `from`, aggregating every complete line into
 /// `out`; returns the new offset (the start of an incomplete trailing
 /// line — a record the writer is still appending is left for the next
@@ -528,8 +612,10 @@ fn consume_file(
     dir: &Path,
     name: &str,
     from: u64,
+    inode: u64,
     out: &mut Aggregates,
     stats: &mut ConsumeStats,
+    mut rows: Option<&mut Vec<RequestRow>>,
 ) -> Result<u64, String> {
     let file = File::open(dir.join(name)).map_err(|e| format!("open {name}: {e}"))?;
     let mut reader = BufReader::new(file);
@@ -551,6 +637,7 @@ fn consume_file(
             // Incomplete trailing line: do not advance past it.
             break;
         }
+        let line_start = offset;
         offset += n as u64;
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -560,6 +647,15 @@ fn consume_file(
             Ok(rec) => {
                 out.add(&day, &rec);
                 stats.records += 1;
+                if let Some(rows) = &mut rows {
+                    rows.push(RequestRow {
+                        spool_file: name.to_string(),
+                        spool_inode: inode,
+                        spool_offset: line_start,
+                        day: day.clone(),
+                        rec,
+                    });
+                }
             }
             Err(_) => {
                 out.bad_lines += 1;
@@ -580,27 +676,35 @@ pub fn consume(
     state: &mut State,
     out: &mut Aggregates,
 ) -> Result<ConsumeStats, String> {
+    let mut rows = Vec::new();
+    consume_with_rows(dir, state, out, &mut rows).map(|s| s)
+}
+
+/// Like [`consume`], but also collects one [`RequestRow`] per parsed record
+/// (for the DB sink's per-request table). `rows` stays empty when nothing
+/// new was consumed.
+pub fn consume_with_rows(
+    dir: &Path,
+    state: &mut State,
+    out: &mut Aggregates,
+    rows: &mut Vec<RequestRow>,
+) -> Result<ConsumeStats, String> {
     let mut stats = ConsumeStats::default();
     let names = spool_files(dir)?;
     let mut seen: Vec<String> = Vec::new();
     for name in &names {
         seen.push(name.clone());
         let meta = std::fs::metadata(dir.join(name)).map_err(|e| format!("stat {name}: {e}"))?;
+        let inode = inode_of(&meta);
         let pos = state.files.get(name).copied();
         let from = match pos {
-            Some(p) if p.inode == inode_of(&meta) && p.offset <= meta.len() => p.offset,
+            Some(p) if p.inode == inode && p.offset <= meta.len() => p.offset,
             _ => 0,
         };
         stats.files += 1;
-        let offset = consume_file(dir, name, from, out, &mut stats)?;
+        let offset = consume_file(dir, name, from, inode, out, &mut stats, Some(rows))?;
         stats.new_bytes += offset - from;
-        state.files.insert(
-            name.clone(),
-            FilePos {
-                inode: inode_of(&meta),
-                offset,
-            },
-        );
+        state.files.insert(name.clone(), FilePos { inode, offset });
     }
     state.files.retain(|name, _| seen.iter().any(|s| s == name));
     Ok(stats)
@@ -621,7 +725,7 @@ pub fn report(dir: &Path, since: Option<&str>) -> Result<Aggregates, String> {
         {
             continue;
         }
-        consume_file(dir, &name, 0, &mut agg, &mut stats)?;
+        consume_file(dir, &name, 0, 0, &mut agg, &mut stats, None)?;
     }
     Ok(agg)
 }
@@ -1029,6 +1133,26 @@ mod tests {
     }
 
     #[test]
+    fn civil_date_math_covers_leap_and_year_boundaries() {
+        assert_eq!(utc_day(0), "1970-01-01");
+        assert_eq!(utc_day(1_766_016_000), "2025-12-18");
+        // Round-trip through the day count.
+        let days = days_from_civil(2026, 12, 18);
+        assert_eq!(civil_from_days(days), (2026, 12, 18));
+        // Month / year / leap-day boundaries.
+        assert_eq!(day_minus_days("2026-01-01", 1).unwrap(), "2025-12-31");
+        assert_eq!(day_minus_days("2024-03-01", 1).unwrap(), "2024-02-29");
+        assert_eq!(day_minus_days("2026-03-01", 1).unwrap(), "2026-02-28");
+        assert_eq!(day_minus_days("2025-01-01", 366).unwrap(), "2024-01-01");
+        // Shape-only days are rejected: impossible month/day and
+        // non-leap Feb 29.
+        assert!(day_minus_days("2026-13-99", 1).is_err());
+        assert!(day_minus_days("2026-02-29", 1).is_err());
+        assert_eq!(day_minus_days("2024-02-29", 1).unwrap(), "2024-02-28");
+        assert!(day_minus_days("2026-1-1", 1).is_err());
+    }
+
+    #[test]
     fn day_from_name_parses_spool_files() {
         assert_eq!(day_from_name("accounting-2026-01-01.jsonl"), "2026-01-01");
         assert_eq!(day_from_name("accounting-unknown.jsonl"), "unknown");
@@ -1089,6 +1213,35 @@ mod tests {
         assert_eq!(stats3.records, 1);
         assert_eq!(agg3.by_model["m1"].prompt_tokens, 1);
         assert!(stats3.new_bytes > 0);
+    }
+
+    #[test]
+    fn consume_collects_request_rows_with_spool_identity() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let lines = [
+            jsonl("m1", "2026-01-01", 200, 10, 5, 0, 100.0),
+            jsonl("m2", "2026-01-01", 500, 0, 0, 0, 50.0),
+        ];
+        write_spool(td.path(), "2026-01-01", &lines);
+        let mut state = State::default();
+        let mut agg = Aggregates::default();
+        let mut rows = Vec::new();
+        let stats = consume_with_rows(td.path(), &mut state, &mut agg, &mut rows).expect("consume");
+        assert_eq!(stats.records, 2);
+        assert_eq!(rows.len(), 2);
+        // Identity = spool file + inode + line-start offset; offsets ascend
+        // (the second line starts after the first line's trailing newline).
+        assert_eq!(rows[0].spool_offset, 0);
+        assert_eq!(rows[1].spool_offset, lines[0].len() as u64 + 1);
+        assert!(rows[0].spool_inode > 0);
+        assert_eq!(rows[0].spool_file, "accounting-2026-01-01.jsonl");
+        assert_eq!(rows[0].day, "2026-01-01");
+        assert_eq!(rows[0].rec.model.as_deref(), Some("m1"));
+        assert_eq!(rows[1].rec.status, Some(500));
+        // A second pass consumes nothing new -> no rows.
+        let mut rows2 = Vec::new();
+        consume_with_rows(td.path(), &mut state, &mut agg, &mut rows2).expect("consume 2");
+        assert!(rows2.is_empty());
     }
 
     #[test]

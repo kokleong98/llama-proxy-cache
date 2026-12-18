@@ -135,7 +135,7 @@ use crate::api::{BackendScope, Dashboard, ProxyStatus, RequestLogRecord};
 use crate::registry::{PluginError, PluginFactory};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -151,6 +151,11 @@ pub const DEFAULT_WINDOW_SECS: u64 = 300;
 pub const DEFAULT_BUCKET_SECS: u64 = 5;
 /// Default recent-requests ring size (per backend scope).
 pub const DEFAULT_MAX_RECENT: usize = 100;
+/// The caller-identity tenant id the dashboard shows for requests that
+/// carry no authenticated identity: the proxy runs without an identity
+/// registry (identity disabled), or the request was rejected before
+/// authentication (e.g. a 401).
+pub const ANONYMOUS_TENANT: &str = "anonymous";
 /// Hard cap on the retained time-series buckets (oldest dropped first):
 /// bounds the memory of the lifetime series that backs the "all time"
 /// filter. At the default 5 s bucket this is ~69 days of history.
@@ -644,6 +649,10 @@ pub struct RecentRow {
     /// Request duration in seconds.
     pub duration_secs: f64,
     pub model: Option<String>,
+    /// Caller-identity tenant id recognized for this request; `anonymous`
+    /// when no identity was authenticated for it (identity disabled on the
+    /// proxy, or the request was rejected before authentication).
+    pub tenant: String,
     /// First 16 hex chars of the KV cache key.
     pub key: Option<String>,
     /// The backend index the request ran on (`None` = no backend work —
@@ -790,6 +799,10 @@ pub struct Counters {
     /// The process's peak resident memory (the high-water mark since
     /// process start, in bytes) as last seen in the range's records.
     pub peak_ram_max_bytes: u64,
+    /// Finished-request count per caller-identity tenant id (`anonymous`
+    /// for requests without an authenticated identity — see
+    /// [`ANONYMOUS_TENANT`]). Empty when no record was folded in.
+    pub by_tenant: BTreeMap<String, u64>,
 }
 
 impl Counters {
@@ -848,6 +861,11 @@ impl Counters {
         if let Some(v) = record.peak_ram_bytes {
             self.peak_ram_max_bytes = self.peak_ram_max_bytes.max(v);
         }
+        let tenant = record
+            .tenant
+            .clone()
+            .unwrap_or_else(|| ANONYMOUS_TENANT.to_string());
+        *self.by_tenant.entry(tenant).or_insert(0) += 1;
     }
 
     /// Merge another counter set into `self` (sums the counters, maxes
@@ -879,6 +897,9 @@ impl Counters {
         self.disk_write_bytes += other.disk_write_bytes;
         self.ram_max_bytes = self.ram_max_bytes.max(other.ram_max_bytes);
         self.peak_ram_max_bytes = self.peak_ram_max_bytes.max(other.peak_ram_max_bytes);
+        for (k, v) in &other.by_tenant {
+            *self.by_tenant.entry(k.clone()).or_insert(0) += v;
+        }
     }
 
     /// Add the counters held by one bucket to `self`.
@@ -950,6 +971,11 @@ impl Counters {
 /// and the range-scoped `range.counters` of the stats payload).
 fn counters_json(c: &Counters) -> Value {
     let total = c.total;
+    let by_tenant: Value = c
+        .by_tenant
+        .iter()
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect();
     json!({
         "total": total,
         "ok": c.ok,
@@ -979,6 +1005,7 @@ fn counters_json(c: &Counters) -> Value {
         "avg_ttft_ms": Counters::avg(c.ttft_n, c.ttft_sum),
         "avg_gen_tps": Counters::avg(c.gen_tps_n, c.gen_tps_sum),
         "avg_prefill_tps": Counters::avg(c.prefill_tps_n, c.prefill_tps_sum),
+        "by_tenant": by_tenant,
     })
 }
 
@@ -1257,6 +1284,10 @@ impl Inner {
                 status: record.status.unwrap_or(0),
                 duration_secs: record.duration_secs.unwrap_or(0.0),
                 model: record.model.clone(),
+                tenant: record
+                    .tenant
+                    .clone()
+                    .unwrap_or_else(|| ANONYMOUS_TENANT.to_string()),
                 key: record.key.clone(),
                 backend: record.backend,
                 slot: record.slot,
@@ -1789,6 +1820,34 @@ const PAGE_HTML: &str = include_str!("dashboard.html");
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tenant_recognized_or_anonymous() {
+        let d = DashboardPlugin::new(params(json!({ "max_recent": 4 }))).unwrap();
+        // One authenticated request and one without (identity disabled or
+        // rejected before auth): the recognized id shows as-is, the other
+        // defaults to `anonymous`.
+        let mut r1 = record(200);
+        r1.tenant = Some("team-a".to_string());
+        d.record_at(100.0, &r1).unwrap();
+        let mut r2 = record(401);
+        r2.tenant = None;
+        d.record_at(101.0, &r2).unwrap();
+
+        let v = d.stats(&proxy(), Some(0), BackendScope::All);
+        let mut tenants: Vec<&str> = v["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["tenant"].as_str().unwrap())
+            .collect();
+        tenants.sort_unstable();
+        assert_eq!(tenants, vec!["anonymous", "team-a"]);
+        // The counters carry the per-tenant breakdown (lifetime and the
+        // range-scoped view share `counters_json`).
+        assert_eq!(v["counters"]["by_tenant"]["team-a"], 1);
+        assert_eq!(v["counters"]["by_tenant"]["anonymous"], 1);
+    }
     use super::*;
     use serde_json::json;
 

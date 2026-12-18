@@ -195,6 +195,7 @@ async fn make_state_inner(
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td)
@@ -262,6 +263,7 @@ async fn make_state_pd(
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     (state, prefill_mock, decode_mock, td)
@@ -906,6 +908,7 @@ async fn dead_backend_traffic_fails_over_to_live_backend() {
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
@@ -999,6 +1002,7 @@ async fn connection_failure_retries_on_other_backend() {
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
@@ -1081,6 +1085,7 @@ async fn probe_recovers_cooled_down_backend() {
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
@@ -1180,6 +1185,7 @@ async fn failing_backend_slots_do_not_pin_all_traffic() {
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
@@ -1251,6 +1257,7 @@ async fn prune_removes_oldest_meta_and_kv_files() {
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
@@ -1441,6 +1448,7 @@ async fn kv_cache_disabled_backend_never_saves_or_restores() {
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
@@ -1521,6 +1529,7 @@ async fn kv_cache_disabled_backend_skips_stream_save() {
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
@@ -1639,6 +1648,7 @@ async fn kv_restore_prefers_kv_enabled_backend() {
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
@@ -1723,6 +1733,7 @@ async fn restore_works_after_prune_and_pruned_key_falls_back() {
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
@@ -1876,6 +1887,7 @@ async fn key_affinity_avoids_redundant_restore() {
             payload_log: None,
             dashboard: None,
             accounting: None,
+            identity: None,
             meta_store: Arc::new(MetaStore::new()),
         };
         (state, mock, kv, td)
@@ -1974,6 +1986,7 @@ async fn restore_touches_lru_timestamp_so_prune_keeps_hot_entry() {
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
@@ -2586,6 +2599,7 @@ async fn make_state_result_cache(
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td, td_rc)
@@ -2753,6 +2767,7 @@ async fn make_state_result_cache_streaming(
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td, td_rc)
@@ -2885,6 +2900,7 @@ async fn make_state_result_cache_cache_control(
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td, td_rc)
@@ -3036,6 +3052,7 @@ async fn keyword_blocklist_rejects_before_result_cache_serves() {
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     // Pre-populate the cache for the blocked prompt's key (a blocked
@@ -3118,6 +3135,7 @@ async fn make_state_with_save_dir(
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td)
@@ -3255,6 +3273,7 @@ async fn restore_rejected_keeps_meta_when_save_dir_unvisible() {
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
@@ -3345,6 +3364,7 @@ async fn make_state_request_log(
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td, log_path)
@@ -3783,6 +3803,7 @@ async fn make_state_accounting(
         payload_log: None,
         dashboard: None,
         accounting: Some(accounting),
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td)
@@ -4085,6 +4106,7 @@ async fn make_state_dashboard(
         payload_log: None,
         dashboard: Some(dashboard),
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td)
@@ -4733,6 +4755,7 @@ async fn dashboard_coalesced_scopes_track_group_records() {
         payload_log: None,
         dashboard: Some(dashboard),
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
@@ -4867,6 +4890,7 @@ async fn dashboard_routes_excluded_from_request_log_and_aggregates() {
         payload_log: None,
         dashboard: Some(dashboard),
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     let app = router(state);
@@ -5710,6 +5734,7 @@ async fn make_state_payload_log() -> (AppState, MockLlama, tempfile::TempDir, st
         payload_log: Some(payload_log),
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock, td, dir)
@@ -5894,6 +5919,7 @@ async fn make_state_multi_model() -> (
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock0, mock1, td, kv0, kv1)
@@ -6168,6 +6194,7 @@ async fn make_two_backend_state() -> (
         payload_log: None,
         dashboard: None,
         accounting: None,
+        identity: None,
         meta_store: Arc::new(MetaStore::new()),
     };
     (state, mock0, mock1, sm_keep, td)
@@ -6426,4 +6453,129 @@ async fn legacy_bare_meta_file_is_migrated_to_prefixed_name_on_next_save() {
         !td.path().join(&bare).exists(),
         "the legacy bare file must be migrated away"
     );
+}
+/// A GET request, optionally carrying an `Authorization` credential.
+fn get_req_auth(uri: &str, auth: &str) -> axum::http::Request<Body> {
+    axum::http::Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(axum::http::header::AUTHORIZATION, auth)
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn identity_middleware_gates_requests_and_revokes_without_restart() {
+    let td = tempfile::TempDir::new().unwrap();
+    let id_path = td.path().join("identities.json");
+    std::fs::write(
+        &id_path,
+        serde_json::json!({ "identities": [
+            { "id": "team-a", "key_sha256": lpcache::identity::key_hash_hex("sk-secret") }
+        ] })
+        .to_string(),
+    )
+    .unwrap();
+    let reg = lpcache::identity::IdentityRegistry::load(&id_path).unwrap();
+    let (mut state, _mock, _td) = make_state(1, None).await;
+    state.identity = Some(Arc::new(reg));
+    let app = router(state);
+
+    // No credential / wrong credential: 401 before any backend work.
+    let resp = app.clone().oneshot(get_req("/v1/models")).await.unwrap();
+    assert_eq!(resp.status(), 401);
+    let resp = app
+        .clone()
+        .oneshot(get_req_auth("/v1/models", "Bearer sk-wrong"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    // A non-bearer scheme is not a credential either.
+    let resp = app
+        .clone()
+        .oneshot(get_req_auth("/v1/models", "Basic sk-secret"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    // Valid key: 200.
+    let resp = app
+        .clone()
+        .oneshot(get_req_auth("/v1/models", "Bearer sk-secret"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // The control plane is not gated (trusted-network posture like the
+    // other `/_control` routes) and the listing never exposes the raw
+    // key — hashes only.
+    let resp = app
+        .clone()
+        .oneshot(get_req("/_control/identity/list"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = read_body(resp).await;
+    assert_eq!(body["identities"][0]["id"], "team-a");
+    assert_eq!(body["identities"][0]["key_sha256"].as_str().unwrap().len(), 64);
+    assert!(!body.to_string().contains("sk-secret"));
+
+    // Bulk import: a list of identities with raw keys in one call.
+    let resp = app
+        .clone()
+        .oneshot(post_req(
+            "/_control/identity/add",
+            &serde_json::json!({ "identities": [
+                { "id": "team-bulk-1", "key": "sk-bulk-1" },
+                { "id": "team-bulk-2", "key": "sk-bulk-2" }
+            ] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = read_body(resp).await;
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["added"], 2);
+    let resp = app
+        .clone()
+        .oneshot(get_req_auth("/v1/models", "Bearer sk-bulk-1"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    // A bad entry in the list rejects the whole call; nothing lands.
+    let resp = app
+        .clone()
+        .oneshot(post_req(
+            "/_control/identity/add",
+            &serde_json::json!({ "identities": [
+                { "id": "team-bulk-3", "key": "sk-bulk-3" },
+                { "id": "team-bulk-4" }
+            ] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let resp = app
+        .clone()
+        .oneshot(get_req_auth("/v1/models", "Bearer sk-bulk-3"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+
+    // Revocation without a restart: empty the file, reload, key dies.
+    std::fs::write(&id_path, serde_json::json!({ "identities": [] }).to_string()).unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/_control/identity/reload")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = app
+        .oneshot(get_req_auth("/v1/models", "Bearer sk-secret"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
 }

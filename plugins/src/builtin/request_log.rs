@@ -574,6 +574,7 @@ mod tests {
             disk_write_bytes: Some(4096),
             ram_bytes: Some(268_435_456),
             peak_ram_bytes: Some(536_870_912),
+            tenant: None,
         }
     }
 

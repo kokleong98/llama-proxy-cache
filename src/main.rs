@@ -12,6 +12,7 @@
 use lpcache::app::{AppState, router, startup_meta_cleanup};
 use lpcache::coalesce::SingleFlight;
 use lpcache::config::{Cli, Config};
+use lpcache::identity::IdentityRegistry;
 use lpcache::meta_store::MetaStore;
 use lpcache::plugins::{
     Accounting, Dashboard, LlamaBackend, PayloadLogger, PluginSpec, Prefilter, RequestLogger,
@@ -240,6 +241,52 @@ async fn main() {
             )
             .with_routing_policy(config.slot_routing_policy),
     );
+    // Caller identity registry (when `--identity-file` /
+    // `LPCACHE_IDENTITY_FILE` is set): a missing or invalid identity file
+    // is a startup error (fail fast; a post-boot reload failure keeps the
+    // old snapshot instead — see the `identity` module). An optional
+    // `--identity-import-file` / `LPCACHE_IDENTITY_IMPORT_FILE` list of
+    // identities (raw or pre-hashed keys) is merged into the registry at
+    // startup and persisted to the identity file (raw keys are hashed
+    // here and never written to the store).
+    let identity = match (&config.identity_file, &config.identity_import_file) {
+        (None, None) => None,
+        (Some(path), import) => {
+            let reg = match IdentityRegistry::load(path) {
+                Ok(reg) => reg,
+                Err(e) => {
+                    eprintln!("lpcache: failed to load identity file: {e}");
+                    std::process::exit(2);
+                }
+            };
+            if let Some(ipath) = import {
+                let entries = match lpcache::identity::read_import_file(ipath) {
+                    Ok(entries) => entries,
+                    Err(e) => {
+                        eprintln!("lpcache: failed to read identity import file: {e}");
+                        std::process::exit(2);
+                    }
+                };
+                if let Err(e) = reg.add_all(entries) {
+                    eprintln!("lpcache: failed to merge identity imports: {e}");
+                    std::process::exit(2);
+                }
+                if let Err(e) = reg.persist() {
+                    eprintln!("lpcache: failed to persist identity imports: {e}");
+                    std::process::exit(2);
+                }
+                tracing::info!("identity imports merged from {}", ipath.display());
+            }
+            tracing::info!("identity checking enabled from {}", path.display());
+            Some(Arc::new(reg))
+        }
+        (None, Some(_)) => {
+            eprintln!(
+                "lpcache: --identity-import-file requires --identity-file (the hash store imports merge into)"
+            );
+            std::process::exit(2);
+        }
+    };
     let state = AppState {
         config: Arc::new(config.clone()),
         clients,
@@ -251,6 +298,7 @@ async fn main() {
         payload_log,
         dashboard,
         accounting,
+        identity,
         meta_store,
     };
 

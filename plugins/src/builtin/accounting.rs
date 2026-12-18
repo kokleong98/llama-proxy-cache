@@ -83,6 +83,10 @@ pub struct AccountingRecord {
     /// The client address.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_ip: Option<String>,
+    /// Caller identity tenant id (present when the proxy authenticates
+    /// callers against pre-hashed API keys; omitted otherwise).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
     /// The response status code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
@@ -218,6 +222,7 @@ impl AccountingRecord {
             method: record.method.clone(),
             uri: record.uri.clone(),
             client_ip: record.client_ip.clone(),
+            tenant: record.tenant.clone(),
             status: record.status,
             model: record.model.clone(),
             stream: record.stream,

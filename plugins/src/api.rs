@@ -346,6 +346,10 @@ pub struct RequestLogRecord {
     pub client_ip: Option<String>,
     /// `cs(User-Agent)`: the `User-Agent` request header.
     pub user_agent: Option<String>,
+    /// Caller identity tenant id (present when the proxy authenticates
+    /// callers against pre-hashed API keys — `--identity-file`; missing
+    /// otherwise).
+    pub tenant: Option<String>,
     /// `cs-bytes`: the request body size in bytes (Content-Length; `-`
     /// when the client did not announce one).
     pub request_bytes: Option<u64>,

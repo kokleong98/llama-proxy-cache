@@ -38,6 +38,12 @@
 //!   not count toward `META_MAX` or occupy a chain depth slot — pinning
 //!   an entry never displaces another. The flag is persisted to disk
 //!   first (it survives a restart), then mirrored in the in-memory store.
+//! - `GET /_control/identity/list`, `POST /_control/identity/reload|add|remove`
+//!   — caller identity management (operator endpoints, always mounted):
+//!   list the tenants (hashes only), reload the pre-hashed key file, add
+//!   or remove a tenant (a raw key is hashed on arrival, never stored).
+//!   Excluded from the request log and dashboard aggregates like the
+//!   other control routes; see the `identity` module.
 //!   404 when the key has no meta file, 400 on a malformed body; excluded
 //!   from the request log and dashboard aggregates like the drain routes
 //!
@@ -90,6 +96,17 @@
 //! about) and appended as one compact JSONL record to the daily spool
 //! file by a dedicated writer thread — for the separate
 //! `lpcache-accountant` process to aggregate.
+//!
+//! Caller identity (optional): when `LPCACHE_IDENTITY_FILE` is set, an
+//! inner middleware authenticates every non-control request against the
+//! pre-hashed API keys in that file — one sha256 plus one hashmap probe
+//! into an in-memory snapshot (no I/O, no `await`: identity never blocks
+//! request processing) — inserting the tenant into the request
+//! extensions and recording it as the request's `tenant` in the
+//! pipeline log / accounting spool. Requests without a valid
+//! `Authorization: Bearer <key>` are rejected with 401 (logged with
+//! reason `missing_api_key` / `invalid_api_key`). Tenants are managed at
+//! runtime through the `/_control/identity/...` endpoints.
 
 use crate::coalesce::{Flight, SharedOutcome, SingleFlight};
 use crate::config::{Config, PdDecodeMode};
@@ -106,6 +123,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use bytes::Bytes;
 use futures::StreamExt;
+use crate::identity::{IdentityEntry, IdentityRegistry, TenantInfo, key_hash_hex};
 use lpcache_plugins::{
     Accounting, BackendError, BackendScope, BackendStatus, Dashboard, JsonChat, LiveKv,
     LlamaBackend, PayloadLogger, Prefilter, PrefilterDecision, PrefilterRequest, ProxyStatus,
@@ -163,6 +181,13 @@ pub struct AppState {
     /// request serving (`None` = disabled — the default). A separate
     /// process (`lpcache-accountant`) aggregates the spool.
     pub accounting: Option<Arc<dyn Accounting>>,
+    /// Optional caller identity registry (loaded from
+    /// `config.identity_file` at startup): when present, the identity
+    /// middleware authenticates every non-control request against the
+    /// pre-hashed API keys (`Authorization: Bearer <key>`), 401 on miss —
+    /// a sha256 + hashmap probe, never I/O (see the `identity` module).
+    /// `None` = identity checking disabled (the default).
+    pub identity: Option<Arc<IdentityRegistry>>,
     /// In-memory mirror of `META_DIR` (see the `meta_store` module): a
     /// write-through cache of the per-key meta files, populated at the
     /// save stage and re-synced from disk at startup and after each
@@ -209,7 +234,14 @@ pub fn router(state: AppState) -> Router {
         // cleanup path (per-save LRU prune + periodic kv_cleanup) — body
         // `{"key": "<64-hex sha256>"}`.
         .route("/_control/meta/pin", post(control_meta_pin))
-        .route("/_control/meta/unpin", post(control_meta_unpin));
+        .route("/_control/meta/unpin", post(control_meta_unpin))
+        // Caller identity management (operator endpoints; same trusted-
+        // network posture as the backend drain routes above): list the
+        // tenants, reload the pre-hashed key file, add or remove a tenant.
+        .route("/_control/identity/list", get(control_identity_list))
+        .route("/_control/identity/reload", post(control_identity_reload))
+        .route("/_control/identity/add", post(control_identity_add))
+        .route("/_control/identity/remove", post(control_identity_remove));
     // The dashboard plugin (when loaded) owns its routes: the page at its
     // configured `path` and the stats API at `{path}/api/stats`.
     if let Some(d) = &state.dashboard {
@@ -218,6 +250,15 @@ pub fn router(state: AppState) -> Router {
             .route(&d.stats_path(), get(dashboard_stats));
     }
     router
+        // Identity middleware (inner layer: the request-log middleware
+        // below still sees and logs its 401 rejections): authenticates
+        // the request against the pre-hashed key snapshot — sha256 +
+        // hashmap probe, no I/O — and is a no-op when no registry is
+        // configured.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            identity_middleware,
+        ))
         // `from_fn_with_state` because the middleware extracts
         // `State<AppState>` (plain `from_fn` has no state).
         .layer(axum::middleware::from_fn_with_state(
@@ -227,20 +268,24 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn models(State(state): State<AppState>) -> Response {
+async fn models(State(state): State<AppState>, req: Request<Body>) -> Response {
     // Model-aware routing: advertise the distinct configured model ids
     // (one entry per model, order of first backend); legacy mode: the
     // single configured MODEL_ID.
-    if state.config.model_routing_enabled() {
+    let resp = if state.config.model_routing_enabled() {
         let data: Vec<Value> = state
             .config
             .available_model_ids()
             .into_iter()
             .map(|id| json!({ "id": id }))
             .collect();
-        return axum::Json(json!({ "data": data })).into_response();
-    }
-    axum::Json(json!({ "data": [{ "id": state.config.model_id }] })).into_response()
+        axum::Json(json!({ "data": data })).into_response()
+    } else {
+        axum::Json(json!({ "data": [{ "id": state.config.model_id }] })).into_response()
+    };
+    // Caller identity attribution (when the identity middleware ran).
+    let tenant = req.extensions().get::<TenantInfo>().map(|t| t.id.clone());
+    with_pipeline_log(resp, PipelineLog { tenant, ..Default::default() })
 }
 
 /// `POST /_control/backends/{index}/drain` — take backend `index` out of
@@ -336,6 +381,139 @@ async fn control_meta_unpin(
     body: Result<axum::Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     control_meta_set_pin(state, body, false).await
+}
+
+/// `GET /_control/identity/list` — the configured tenants (ids, key
+/// hashes, tags; never raw keys).
+async fn control_identity_list(State(state): State<AppState>) -> Response {
+    let Some(reg) = state.identity.as_deref() else {
+        return json_error(503, "identity management disabled (--identity-file)");
+    };
+    axum::Json(json!({ "identities": reg.list() })).into_response()
+}
+
+/// `POST /_control/identity/reload` — re-read the identity file and swap
+/// the snapshot (the read runs on `spawn_blocking`: identity file I/O
+/// never sits on the request path).
+async fn control_identity_reload(State(state): State<AppState>) -> Response {
+    let Some(reg) = state.identity.clone() else {
+        return json_error(503, "identity management disabled (--identity-file)");
+    };
+    match tokio::task::spawn_blocking(move || reg.reload()).await {
+        Ok(Ok(())) => axum::Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => json_error(500, format!("identity reload failed: {e}")),
+        Err(e) => json_error(500, format!("identity reload task failed: {e}")),
+    }
+}
+
+/// One identity entry from a control-plane JSON object: trimmed non-empty
+/// `id`, exactly one key form — raw `key` (hashed here, never stored) or
+/// `key_sha256` (validated by the registry) — and optional `tags`.
+fn entry_from_value(v: &serde_json::Value) -> Result<IdentityEntry, String> {
+    let id = v.get("id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if id.is_empty() {
+        return Err("empty tenant id".to_string());
+    }
+    let tags = v
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let key_hash =
+        match (v.get("key").and_then(Value::as_str), v.get("key_sha256").and_then(Value::as_str)) {
+            (Some(k), None) => key_hash_hex(k),
+            (None, Some(h)) => h.trim().to_string(),
+            (Some(_), Some(_)) => return Err("give \"key\" or \"key_sha256\", not both".to_string()),
+            (None, None) => return Err("needs \"key\" or \"key_sha256\"".to_string()),
+        };
+    Ok(IdentityEntry { id, key_hash, tags })
+}
+
+/// `POST /_control/identity/add` — add (or replace by id) a tenant:
+/// body `{"id": "<tenant>", "key": "<raw api key>"}` or
+/// `{"id": "<tenant>", "key_sha256": "<64-hex>"}`, plus optional
+/// `"tags": ["..."]`. A raw key is hashed here and never stored or
+/// logged; the snapshot mutation is in-memory and the file write runs on
+/// `spawn_blocking`.
+async fn control_identity_add(
+    State(state): State<AppState>,
+    body: Result<axum::Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Some(reg) = state.identity.clone() else {
+        return json_error(503, "identity management disabled (--identity-file)");
+    };
+    let Ok(axum::Json(v)) = body else {
+        return json_error(400, "body must be {\"id\": \"<tenant>\", \"key\" | \"key_sha256\": ...}");
+    };
+    // A single entry object, or a list (`{"identities": [...]}`) for bulk
+    // imports: every entry goes through `entry_from_value` and lands in
+    // the snapshot in one all-or-nothing `add_all`.
+    let entries: Vec<IdentityEntry> = match v.get("identities").and_then(Value::as_array) {
+        Some(list) => {
+            let mut out = Vec::with_capacity(list.len());
+            for (i, e) in list.iter().enumerate() {
+                match entry_from_value(e) {
+                    Ok(entry) => out.push(entry),
+                    Err(msg) => return json_error(400, format!("identities[{i}]: {msg}")),
+                }
+            }
+            if out.is_empty() {
+                return json_error(400, "\"identities\" must be a non-empty list");
+            }
+            out
+        }
+        None => match entry_from_value(&v) {
+            Ok(entry) => vec![entry],
+            Err(msg) => {
+                return json_error(400, format!("body needs \"key\" (raw) or \"key_sha256\": {msg}"))
+            }
+        },
+    };
+    let added = entries.len();
+    if let Err(e) = reg.add_all(entries) {
+        return json_error(400, format!("identity add failed: {e}"));
+    }
+    match persist_identity(Arc::clone(&reg)).await {
+        Ok(()) => axum::Json(json!({ "ok": true, "added": added })).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// `POST /_control/identity/remove` — remove a tenant: body
+/// `{"id": "<tenant>"}`.
+async fn control_identity_remove(
+    State(state): State<AppState>,
+    body: Result<axum::Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Some(reg) = state.identity.clone() else {
+        return json_error(503, "identity management disabled (--identity-file)");
+    };
+    let Ok(axum::Json(v)) = body else {
+        return json_error(400, "body must be {\"id\": \"<tenant>\"}");
+    };
+    let id = v.get("id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if id.is_empty() {
+        return json_error(400, "body must be {\"id\": \"<tenant>\"}");
+    }
+    let removed = reg.remove(&id);
+    match persist_identity(Arc::clone(&reg)).await {
+        Ok(()) => axum::Json(json!({ "ok": true, "removed": removed })).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// Persist the snapshot to the identity file off the async workers
+/// (blocking write); `Ok(())` = persisted, `Err(resp)` = the error
+/// response to return.
+async fn persist_identity(reg: Arc<IdentityRegistry>) -> Result<(), Response> {
+    match tokio::task::spawn_blocking(move || reg.persist()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            tracing::error!("identity_persist_fail: {e}");
+            Err(json_error(500, format!("identity persist failed: {e}")))
+        }
+        Err(e) => Err(json_error(500, format!("identity persist task failed: {e}"))),
+    }
 }
 
 /// The shared pin/unpin implementation: parse `{"key": ...}`, flip the
@@ -582,6 +760,9 @@ pub(crate) struct PipelineLog {
     /// full form of `lpcache-key`; the dashboard's KV Cache tab pin control
     /// POSTs it to `/_control/meta/pin|unpin`).
     pub key_full: Option<String>,
+    /// Caller identity tenant id (present when the identity middleware
+    /// authenticated the request — `--identity-file`; missing otherwise).
+    pub tenant: Option<String>,
     /// `lpcache-n-words`.
     pub n_words: Option<usize>,
     /// `lpcache-is-big`.
@@ -861,6 +1042,7 @@ impl Drop for PendingRequestLog {
         // (see the `procsample` module for the concurrency caveat).
         let proc = self.proc0.delta(&ProcSample::now());
         let record = RequestLogRecord {
+            tenant: self.pl.tenant.clone(),
             datetime: Some(format_utc(now.as_secs(), now.subsec_nanos())),
             method: Some(self.method.clone()),
             uri: self.uri.clone(),
@@ -946,6 +1128,72 @@ impl Drop for PendingRequestLog {
 /// the proxy mounts for a dashboard).
 fn is_dashboard_own_route(path: &str, d: &dyn Dashboard) -> bool {
     path == d.path() || path == d.stats_path()
+}
+
+/// Caller identity middleware (active when `AppState::identity` is set):
+/// authenticates the request against the pre-hashed API key snapshot —
+/// one sha256 plus one hashmap probe, no I/O and no `await` in between
+/// (see the `identity` module docs) — and inserts the [`TenantInfo`]
+/// into the request extensions for attribution. Requests without a
+/// valid `Authorization: Bearer <key>` are rejected with 401 before any
+/// backend work; the rejection carries a [`PipelineLog`] (reason
+/// `missing_api_key` / `invalid_api_key`) so the request-log middleware
+/// (the outer layer) still records it. Operator (`/_control/...`) and
+/// dashboard-own routes are skipped — same rule as the request-log
+/// middleware. With no registry configured this is a pass-through.
+async fn identity_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let Some(reg) = state.identity.as_deref() else {
+        return next.run(req).await;
+    };
+    let path = req.uri().path();
+    if path.starts_with("/_control/")
+        || state
+            .dashboard
+            .as_deref()
+            .is_some_and(|d| is_dashboard_own_route(path, d))
+    {
+        return next.run(req).await;
+    }
+    let Some(key) = bearer_key(req.headers()) else {
+        tracing::warn!("identity_reject missing_api_key");
+        let mut pl = PipelineLog::default();
+        pl.reason = Some("missing_api_key".into());
+        return with_pipeline_log(json_error(401, "missing Authorization: Bearer <api key>"), pl);
+    };
+    match reg.lookup(&key) {
+        Some(tenant) => {
+            let mut req = req;
+            req.extensions_mut().insert(tenant);
+            next.run(req).await
+        }
+        None => {
+            tracing::warn!("identity_reject invalid_api_key");
+            let mut pl = PipelineLog::default();
+            pl.reason = Some("invalid_api_key".into());
+            with_pipeline_log(json_error(401, "invalid API key"), pl)
+        }
+    }
+}
+
+/// The presented API key: the `Authorization: Bearer <key>` credential
+/// (scheme case-insensitive); `None` when the header is missing, not a
+/// bearer credential, or carries an empty key.
+fn bearer_key(headers: &axum::http::HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, credential) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let credential = credential.trim();
+    if credential.is_empty() {
+        None
+    } else {
+        Some(credential.to_string())
+    }
 }
 
 /// Request-log / dashboard / accounting middleware (active when
@@ -1049,6 +1297,9 @@ async fn request_log_middleware(
 
 async fn chat(State(state): State<AppState>, req: axum::http::Request<Body>) -> Response {
     let t0 = Instant::now();
+    // Caller identity (when the identity middleware authenticated this
+    // request): attributed in the pipeline log / accounting spool.
+    let tenant = req.extensions().get::<TenantInfo>().map(|t| t.id.clone());
     // The request's HTTP headers (names lowercased, values as strings) are
     // shared with the prefilter so header-driven adapters (e.g. the
     // `result_cache` plugin's `cache_control` no-cache bypass) can see them.
@@ -1116,6 +1367,7 @@ async fn chat(State(state): State<AppState>, req: axum::http::Request<Body>) -> 
             let mut pl = PipelineLog {
                 model: Some(client_model.clone()),
                 stream: Some(stream),
+                tenant: tenant.clone(),
                 ..Default::default()
             };
             pl.reason = Some("model_not_found".into());
@@ -1154,6 +1406,7 @@ async fn chat(State(state): State<AppState>, req: axum::http::Request<Body>) -> 
     let mut pl = PipelineLog {
         model: Some(client_model.clone()),
         stream: Some(stream),
+        tenant,
         key: Some(short16(&key)),
         key_full: Some(key.clone()),
         n_words: Some(n_words),

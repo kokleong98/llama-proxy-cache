@@ -476,6 +476,23 @@ pub struct Config {
     /// the accounting spool (>= 1; records beyond it are dropped and
     /// counted).
     pub accounting_queue_size: usize,
+    /// `LPCACHE_IDENTITY_FILE`: when set, callers authenticate against the
+    /// pre-hashed API keys in this JSON file (the `identity` registry): a
+    /// request without a valid `Authorization: Bearer <key>` is rejected
+    /// with 401 before any backend work. The per-request check is a
+    /// sha256 + hashmap probe into an in-memory snapshot (no I/O), so
+    /// identity never blocks request processing; management goes through
+    /// the `/_control/identity/...` endpoints. `None` = identity checking
+    /// disabled (the default).
+    pub identity_file: Option<PathBuf>,
+    /// `--identity-import-file` / `LPCACHE_IDENTITY_IMPORT_FILE`: a JSON
+    /// file with a *list* of identities (`{"identities": [{"id",
+    /// "key" | "key_sha256", "tags"}]}`) merged into the identity
+    /// registry at startup — raw keys are hashed on load and never stored;
+    /// the merged snapshot is persisted to [`Self::identity_file`].
+    /// Requires `identity_file` (the hash store imports merge into).
+    /// `None` = no bootstrap import (the default).
+    pub identity_import_file: Option<PathBuf>,
     /// `PD_DISAGGREGATION`: when `true`, big requests may be split into a
     /// prefill task and a decode task routed to (possibly different) slots
     /// (see `docs/pd-disaggregation.md`). Off (the default) = the fused
@@ -570,6 +587,12 @@ pub struct Cli {
     /// Maps to `ACCOUNTING_QUEUE_SIZE` (the bounded hand-off queue
     /// capacity; >= 1).
     pub accounting_queue_size: Option<String>,
+    /// Maps to `LPCACHE_IDENTITY_FILE` (the pre-hashed caller identity
+    /// file; unset = identity checking disabled).
+    pub identity_file: Option<String>,
+    /// Maps to `LPCACHE_IDENTITY_IMPORT_FILE` (the bootstrap identity
+    /// import list; unset = no import).
+    pub identity_import_file: Option<String>,
     /// Maps to `PD_DISAGGREGATION` (`true`/`false`, or `1`/`0`).
     pub pd_disaggregation: Option<String>,
     /// Maps to `PD_DECODE_MODE` (`fused` | `sticky` | `disagg`).
@@ -627,6 +650,8 @@ impl Config {
             request_payload_dir: None,
             accounting_dir: None,
             accounting_queue_size: DEFAULT_ACCOUNTING_QUEUE_SIZE,
+            identity_file: None,
+            identity_import_file: None,
             pd_disaggregation: DEFAULT_PD_DISAGGREGATION,
             pd_decode_mode: PdDecodeMode::default(),
             pd_prefill_max_tokens: DEFAULT_PD_PREFILL_MAX_TOKENS,
@@ -1164,6 +1189,17 @@ impl Config {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
             accounting_queue_size: env_accounting_queue_size(vars),
+            // Unset / blank file = identity checking disabled.
+            identity_file: vars
+                .get("LPCACHE_IDENTITY_FILE")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            identity_import_file: vars
+                .get("LPCACHE_IDENTITY_IMPORT_FILE")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
             pd_disaggregation: env_bool(vars, "PD_DISAGGREGATION", DEFAULT_PD_DISAGGREGATION),
             pd_decode_mode: env_pd_decode_mode(vars),
             pd_prefill_max_tokens: env_int(
@@ -1418,6 +1454,8 @@ impl Cli {
                 "--request-payload-dir" => cli.request_payload_dir = Some(value),
                 "--accounting-dir" => cli.accounting_dir = Some(value),
                 "--accounting-queue-size" => cli.accounting_queue_size = Some(value),
+                "--identity-file" => cli.identity_file = Some(value),
+                "--identity-import-file" => cli.identity_import_file = Some(value),
                 "--pd-disaggregation" => cli.pd_disaggregation = Some(value),
                 "--pd-decode-mode" => cli.pd_decode_mode = Some(value),
                 "--pd-prefill-max-tokens" => cli.pd_prefill_max_tokens = Some(value),
@@ -1473,6 +1511,8 @@ Options:
   --request-payload-dir <PATH>  REQUEST_PAYLOAD_DIR  write each chat request's raw payload to a unique file in this directory as it arrives (relative paths resolve against the CWD, created at startup; default: disabled)
   --accounting-dir <PATH>       ACCOUNTING_DIR       append one compact JSONL usage record per finished request to the daily spool file in this directory (relative paths resolve against the CWD, created at startup; aggregated out-of-process by `lpcache-accountant`; default: disabled)
   --accounting-queue-size <N>   ACCOUNTING_QUEUE_SIZE  bounded hand-off queue capacity of the accounting spool (records beyond it are dropped and counted — accounting never blocks the request path; default 4096, must be >= 1)
+  --identity-file <PATH>        LPCACHE_IDENTITY_FILE  authenticate callers against the pre-hashed API keys in this JSON file ({"identities": [{"id", "key_sha256", "tags"}]}): 401 without a valid `Authorization: Bearer <key>`; the check is a sha256 + hashmap probe (never blocks the request path); manage tenants via /_control/identity/{list,reload,add,remove} (default: disabled)
+  --identity-import-file <PATH> LPCACHE_IDENTITY_IMPORT_FILE  bootstrap list of identities with raw or pre-hashed keys ({"identities": [{"id", "key" | "key_sha256", "tags"}]}): merged into the identity registry at startup (raw keys are hashed, never stored) and persisted to the identity file; requires --identity-file (default: none)
   --pd-disaggregation <BOOL>    PD_DISAGGREGATION    split big requests into prefill + decode tasks routed to (possibly different) slots (default false)
   --pd-decode-mode <MODE>       PD_DECODE_MODE       decode placement: fused | sticky | disagg (default sticky)
   --pd-prefill-max-tokens <N>   PD_PREFILL_MAX_TOKENS max_tokens bound of the prefill task's bounded chat call (default 0)
@@ -1595,6 +1635,8 @@ Notes:
             ("REQUEST_PAYLOAD_DIR", &self.request_payload_dir),
             ("ACCOUNTING_DIR", &self.accounting_dir),
             ("ACCOUNTING_QUEUE_SIZE", &self.accounting_queue_size),
+            ("LPCACHE_IDENTITY_FILE", &self.identity_file),
+            ("LPCACHE_IDENTITY_IMPORT_FILE", &self.identity_import_file),
             ("PD_DISAGGREGATION", &self.pd_disaggregation),
             ("PD_DECODE_MODE", &self.pd_decode_mode),
             ("PD_PREFILL_MAX_TOKENS", &self.pd_prefill_max_tokens),
@@ -2451,6 +2493,64 @@ mod tests {
         let specs = c.plugin_specs().expect("specs");
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].params["dir"], "/other");
+    }
+
+    #[test]
+    fn identity_file_cli_and_env() {
+        let cli = Cli::parse(vec![
+            "--identity-file".to_string(),
+            "/etc/lpcache/identities.json".to_string(),
+        ])
+        .unwrap();
+        let merged = cli.merged_env(&HashMap::new());
+        assert_eq!(
+            merged.get("LPCACHE_IDENTITY_FILE").map(|s| s.as_str()),
+            Some("/etc/lpcache/identities.json")
+        );
+        let c = Config::from_env_map(&vars(&[(
+            "LPCACHE_IDENTITY_FILE",
+            " /etc/lpcache/identities.json ",
+        )]));
+        assert_eq!(
+            c.identity_file.as_deref(),
+            Some(std::path::Path::new("/etc/lpcache/identities.json"))
+        );
+        // Blank / unset = identity checking disabled.
+        assert!(
+            Config::from_env_map(&vars(&[("LPCACHE_IDENTITY_FILE", "  ")]))
+                .identity_file
+                .is_none()
+        );
+        assert!(Config::from_env_map(&HashMap::new()).identity_file.is_none());
+    }
+
+    #[test]
+    fn identity_import_file_cli_and_env() {
+        let cli = Cli::parse(vec![
+            "--identity-import-file".to_string(),
+            "/etc/lpcache/import.json".to_string(),
+        ])
+        .unwrap();
+        let merged = cli.merged_env(&HashMap::new());
+        assert_eq!(
+            merged.get("LPCACHE_IDENTITY_IMPORT_FILE").map(|s| s.as_str()),
+            Some("/etc/lpcache/import.json")
+        );
+        let c = Config::from_env_map(&vars(&[(
+            "LPCACHE_IDENTITY_IMPORT_FILE",
+            " /etc/lpcache/import.json ",
+        )]));
+        assert_eq!(
+            c.identity_import_file.as_deref(),
+            Some(std::path::Path::new("/etc/lpcache/import.json"))
+        );
+        // Blank / unset = no bootstrap import.
+        assert!(
+            Config::from_env_map(&vars(&[("LPCACHE_IDENTITY_IMPORT_FILE", "  ")]))
+                .identity_import_file
+                .is_none()
+        );
+        assert!(Config::from_env_map(&HashMap::new()).identity_import_file.is_none());
     }
 
     #[test]
