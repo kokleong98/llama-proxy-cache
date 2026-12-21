@@ -206,13 +206,13 @@ fn apply_entry(next: &mut Snapshot, entry: IdentityEntry) -> Result<(), Identity
         // Replacing a key: free the old hash first.
         next.by_hash.remove(&old.key_hash);
     }
-    if let Some(owner) = next.by_hash.get(&entry.key_hash) {
-        if owner.id != entry.id {
-            return Err(IdentityError::Invalid(format!(
-                "key_sha256 already used by tenant {}",
-                owner.id
-            )));
-        }
+    if let Some(owner) = next.by_hash.get(&entry.key_hash)
+        && owner.id != entry.id
+    {
+        return Err(IdentityError::Invalid(format!(
+            "key_sha256 already used by tenant {}",
+            owner.id
+        )));
     }
     next.by_hash.insert(
         entry.key_hash.clone(),

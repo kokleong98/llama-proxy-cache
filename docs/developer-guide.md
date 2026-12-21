@@ -42,7 +42,7 @@ llama-proxy-cache/
 │       ├── api.rs          # the seven adapter traits + shared types
 │       ├── registry.rs     # PluginSpec, PluginFactory, Registry, loaders
 │       └── builtin/        # keyword, chain, result_cache, qwen_guard, llama,
-│                           # request_log, payload_log, dashboard
+│                           # request_log, payload_log, accounting, dashboard
 ├── configurator/           # the lpcache-config crate (CLI + web config builder)
 ├── tests/                  # integration tests (api.rs, client.rs) against MockLlama
 ├── examples/               # mock_llama.rs (local mock server), load_test.rs
@@ -145,7 +145,7 @@ of choice before trusting a change. Each snippet does one non-streaming
 request and prints the status; a `200` with a `choices` array means the whole
 path (parse → key → slot → backend → response) works. For **streaming** and the
 **operator** endpoints in every language, see
-[API Specification §10](api-spec.md#10-client-examples).
+[API Specification §11](api-spec.md#11-client-examples).
 
 **Bash**
 

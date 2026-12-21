@@ -36,6 +36,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GitHub Actions CI workflow (`.github/workflows/ci.yml`): rustfmt check,
   clippy (`--workspace --all-targets -- -D warnings`), and the full test
   suite (`cargo test --workspace`) on every push and pull request.
+- **Caller identity management** (opt-in, `LPCACHE_IDENTITY_FILE` /
+  `--identity-file`): requests are authenticated against a JSON file of
+  **pre-hashed** API keys (`Authorization: Bearer <key>`; the lookup is
+  one sha256 + one hashmap probe per request — never blocking, raw keys
+  never stored). A second middleware gates every route except the
+  trusted-network `/_control/` operator routes and the dashboard's own
+  routes (401 `missing_api_key` / `invalid_api_key`); the tenant (id +
+  tags) is attached for attribution and flows into the request log /
+  dashboard / accounting records. Tenants are managed at runtime through
+  `/_control/identity/list|reload|add|remove` (add accepts raw or
+  pre-hashed keys, all-or-nothing; reload/add/remove persist the file off
+  the async workers — revocation without a restart).
+  `LPCACHE_IDENTITY_IMPORT_FILE` / `--identity-import-file` bootstraps
+  the file from raw or pre-hashed entries (merged + persisted at
+  startup). Full endpoint reference: [API Specification
+  §6](docs/api-spec.md#6-caller-identity-optional).
 
 ### Changed
 
@@ -44,6 +60,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `include_str!` — the served page stays self-contained (no runtime file
   lookup, no external assets) and the HTML is now maintained as a plain file
   (editor syntax highlighting, formatting and diffs).
+- **Filesystem-safe cache filenames**: the model prefix of every derived
+  cache filename — the KV basename, the meta basename and the
+  result-cache entry name — now passes through
+  `hashing::sanitize_model_prefix` (lowercase; every character outside
+  `[a-z0-9._-]` → `_`; dot runs collapse), so a backend reporting its
+  model id as a full path (the default llama-server launch without
+  `--alias`) still yields filenames llama-server accepts instead of
+  `400 Invalid filename` (the cache key is unchanged — it is computed
+  over the raw id). Related hardening: the mock backend enforces
+  llama-server's `fs_validate_filename` rules on `action=save|restore`
+  filenames (400 `Invalid filename`, mirroring the real server);
+  `POST /_control/meta/pin|unpin` rejects any key that is not exactly 64
+  lowercase hex characters before it touches disk; the `payload_log`
+  filename's key fragment is filtered to `[A-Za-z0-9._-]`.
 
 ## [0.14.0] - 2026-12-08
 

@@ -3,7 +3,7 @@
 [← Suite index](README.md)
 
 Part of the [lpcache regression test cases](README.md): every entry maps
-1:1 to a test function; the full suite (413 tests + 2 ignored) runs with
+1:1 to a test function; the full suite (466 tests + 2 ignored) runs with
 `cargo test --workspace`.
 
 `KvFileLocks` — the per-basename locks held across the `action=save` /
@@ -35,10 +35,10 @@ into `cargo test` as shown above.
 
 | # | Test case (exact filter) | Kind | Source | What it verifies | Expected result |
 |---|--------------------------|------|--------|------------------|-----------------|
-| 1 | `kv_file_lock::tests::same_basename_is_serialized` | async | [L126](../src/kv_file_lock.rs#L126) | a second `lock("m_k1")` while the first guard is held | the second waits (not finished after 20 ms), shares the single map entry, completes once the first drops, entry pruned |
-| 2 | `kv_file_lock::tests::different_basenames_do_not_block` | async | [L150](../src/kv_file_lock.rs#L150) | `lock("m_b")` while `lock("m_a")` is held | the second lock completes immediately (2 live entries); each drop prunes its own entry |
-| 3 | `kv_file_lock::tests::relock_after_prune_creates_a_fresh_entry` | async | [L167](../src/kv_file_lock.rs#L167) | lock → drop → lock the same name | the map drains to empty on drop and the re-lock works (fresh entry, exclusive again) |
-| 4 | `kv_file_lock::tests::concurrent_same_key_tasks_all_complete_and_map_drains` | async | [L183](../src/kv_file_lock.rs#L183) | 32 tasks locking/unlocking one basename concurrently | all 32 complete (no deadlock, no lost wakeup) and the map drains to empty (the prune race is sound) |
+| 1 | `kv_file_lock::tests::same_basename_is_serialized` | async | [L126](../src/kv_file_lock.rs#126) | a second `lock("m_k1")` while the first guard is held | the second waits (not finished after 20 ms), shares the single map entry, completes once the first drops, entry pruned |
+| 2 | `kv_file_lock::tests::different_basenames_do_not_block` | async | [L150](../src/kv_file_lock.rs#150) | `lock("m_b")` while `lock("m_a")` is held | the second lock completes immediately (2 live entries); each drop prunes its own entry |
+| 3 | `kv_file_lock::tests::relock_after_prune_creates_a_fresh_entry` | async | [L167](../src/kv_file_lock.rs#167) | lock → drop → lock the same name | the map drains to empty on drop and the re-lock works (fresh entry, exclusive again) |
+| 4 | `kv_file_lock::tests::concurrent_same_key_tasks_all_complete_and_map_drains` | async | [L183](../src/kv_file_lock.rs#183) | 32 tasks locking/unlocking one basename concurrently | all 32 complete (no deadlock, no lost wakeup) and the map drains to empty (the prune race is sound) |
 
 ## Coverage map — surface → tests
 

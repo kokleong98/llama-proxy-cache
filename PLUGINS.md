@@ -225,7 +225,7 @@ Live result ([§6](#6-live-validation-llama-32-1b)): a request containing `secre
 
 ### 3.2 `result_cache` — file-based result cache + cached-result prefilter
 
-**What it does.** Stores completed non-streaming backend results on disk (one `{lowercase(model_id)}_{key}.json` per request KV cache key — the KV cache file naming convention, each `{status, body, stored_at}`) and serves fresh (non-expired) same-key requests from that cache before any slot/backend work. Legacy bare `{key}.json` entries written before the model prefix existed are still read and migrated to the new name on first access.
+**What it does.** Stores completed non-streaming backend results on disk (one `{lowercase(model_id)}_{key}.json` per request KV cache key — the KV cache file naming convention, the model prefix filesystem-sanitized (every character outside `[a-z0-9._-]` becomes `_`, dot runs collapse to one) so a backend reporting a full model path still yields a valid entry name, each `{status, body, stored_at}`) and serves fresh (non-expired) same-key requests from that cache before any slot/backend work. Legacy bare `{key}.json` entries written before the model prefix existed are still read and migrated to the new name on first access.
 
 **Behavior.**
 - The plugin is **both** a prefilter and a `ResultStore`. The proxy takes the store from `Prefilter::result_store` and stores fresh **non-streaming 200 JSON** results under the request key after the backend call.
@@ -241,7 +241,7 @@ Live result ([§6](#6-live-validation-llama-32-1b)): a request containing `secre
 
 | Param | Default | Meaning |
 |---|---|---|
-| `dir` (required) | — | Cache-result dir (holds the `{lowercase(model_id)}_{key}.json` entries); created on first write |
+| `dir` (required) | — | Cache-result dir (holds the `{lowercase(model_id)}_{key}.json` entries — sanitized model prefix); created on first write |
 | `ttl_secs` | `300` | Per-entry expiry in seconds; `0` = never expire |
 | `cleanup` | — | `"remove_after_serve"` for one-shot cleanup; omitted/`null` = no cleanup |
 | `cache_streaming` | `false` | Also cache streaming results (aggregated) and serve cached entries to streaming clients |

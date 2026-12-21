@@ -505,6 +505,9 @@ async fn control_identity_remove(
 /// Persist the snapshot to the identity file off the async workers
 /// (blocking write); `Ok(())` = persisted, `Err(resp)` = the error
 /// response to return.
+// axum's `Response` is inherently larger than 128 bytes; boxing the Err
+// variant would only add indirection at the two call sites for no gain.
+#[allow(clippy::result_large_err)]
 async fn persist_identity(reg: Arc<IdentityRegistry>) -> Result<(), Response> {
     match tokio::task::spawn_blocking(move || reg.persist()).await {
         Ok(Ok(())) => Ok(()),
@@ -542,6 +545,19 @@ async fn control_meta_set_pin(
                 .into_response();
         }
     };
+    // The key names the meta file (`locate_meta` joins it into a path
+    // under META_DIR): enforce the documented shape — a 64-hex sha256 —
+    // before it touches disk. Anything else is rejected: a path-style key
+    // (`../..`, an absolute path) would otherwise escape META_DIR — the
+    // same class as the KV basename sanitization
+    // (`hashing::sanitize_model_prefix`).
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({ "error": "body must be {\"key\": \"<64-hex sha256>\"}" })),
+        )
+            .into_response();
+    }
     // Blocking disk I/O (read + atomic rewrite of one small file) — keep
     // it off the async worker threads, like the rest of the meta I/O.
     let store = state.meta_store.clone();
@@ -1160,8 +1176,7 @@ async fn identity_middleware(
     }
     let Some(key) = bearer_key(req.headers()) else {
         tracing::warn!("identity_reject missing_api_key");
-        let mut pl = PipelineLog::default();
-        pl.reason = Some("missing_api_key".into());
+        let pl = PipelineLog { reason: Some("missing_api_key".into()), ..Default::default() };
         return with_pipeline_log(json_error(401, "missing Authorization: Bearer <api key>"), pl);
     };
     match reg.lookup(&key) {
@@ -1172,8 +1187,7 @@ async fn identity_middleware(
         }
         None => {
             tracing::warn!("identity_reject invalid_api_key");
-            let mut pl = PipelineLog::default();
-            pl.reason = Some("invalid_api_key".into());
+            let pl = PipelineLog { reason: Some("invalid_api_key".into()), ..Default::default() };
             with_pipeline_log(json_error(401, "invalid API key"), pl)
         }
     }

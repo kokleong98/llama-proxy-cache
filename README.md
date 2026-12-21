@@ -38,7 +38,7 @@ full prefill cost every time.
    (default `["Unsafe"]`) or `reject_categories` (default none); and the
    **result cache** (`result_cache`) answers fresh
    (non-expired) same-key requests with a previously cached backend
-   result stored at `{dir}/{lowercase(model_id)}_{key}.json` — fresh non-streaming results are
+   result stored at `{dir}/{lowercase(model_id)}_{key}.json` (the model prefix is filesystem-sanitized) — fresh non-streaming results are
    stored there after the backend call; streaming requests are never
    served from the cache by default (set the plugin's `cache_streaming`
    param to `true` to also aggregate completed streaming results into a
@@ -65,7 +65,7 @@ full prefill cost every time.
 3. **Big/small requests** — requests with more than `BIG_THRESHOLD_WORDS`
    (default 500) words are "big": they run with `cache_prompt=true` and
    their KV cache is saved to the backend after completion, with a
-   `{lowercase(model_id)}_{key}.meta.json` file (block hashes, model id,
+   `{lowercase(model_id)}_{key}.meta.json` file (the model prefix is filesystem-sanitized; block hashes, model id,
    wpb, timestamp) written to `META_DIR`. A legacy bare `{key}.meta.json`
    file (from a pre-model-prefix build) is still read and is migrated to
    the prefixed name on the key's next save. When `SKIP_SAVE_ON_SELF_RESTORE` is on (the default) the
@@ -146,7 +146,10 @@ full prefill cost every time.
    found` (the error lists the available ids); requests then only run on
    matching backends, `GET /v1/models` advertises the configured ids
    instead of `MODEL_ID`, and the KV cache files are named
-   `{lowercase(model_id)}_{key}` so different models' caches never collide
+   `{lowercase(model_id)}_{key}` (the model prefix is
+   filesystem-sanitized — every character outside `[a-z0-9._-]` becomes
+   `_` — so a path-style model id still yields a valid filename) so
+   different models' caches never collide
    in a shared `--slot-save-path` dir. Without `model_id`s (the default)
    behaviour is unchanged.
 10. **Prefill/decode disaggregation** (optional) — with
@@ -165,6 +168,14 @@ full prefill cost every time.
     request log's `lpcache-pd-mode` records `pd` / `sticky` / `fallback`
     (`-` on the plain fused path). See
     [docs/pd-disaggregation.md](docs/pd-disaggregation.md).
+11. **Caller identity** (optional) — with `LPCACHE_IDENTITY_FILE`, every
+    request except the trusted-network `/_control/` operator routes and the
+    dashboard's own routes requires `Authorization: Bearer <api key>` (401
+    when missing/invalid); keys are stored **pre-hashed** (the lookup is
+    one sha256 + one hashmap probe — never blocking), tenants are managed
+    at runtime through `/_control/identity/list|reload|add|remove` and
+    revocation takes effect without a restart — see
+    [API Specification §6](docs/api-spec.md#6-caller-identity-optional).
 
 ## Stack
 
@@ -189,7 +200,7 @@ and the query string (llama.cpp accepts it in several places depending on the bu
 | `LCP_TH`            | `0.1`               | minimum LCP block ratio to restore a cache     |
 | `SKIP_SAVE_ON_SELF_RESTORE` | `true`        | skip the post-request KV save when the request successfully restored its own key (a cold restore's 200 proved the file's presence; a warm "already running" no-op restore skips while the key's meta file is still on disk, and re-saves to heal it when the meta is gone; ratio-1.0 prefix matches, i.e. multi-turn extensions, still save) |
 | `SKIP_SAVE_SIMILARITY_TH`   | `0.85`        | when `> 0`, skip the post-request KV save + meta write of a big request that successfully restored from a candidate key when the candidate's shared block prefix covers at least this fraction (0..1) of the request's own blocks — a near-duplicate extension's KV adds little beyond the candidate's (limiting KV save API calls); `0` = disabled (always save) |
-| `META_DIR`          | `./kv_meta`         | where `{lowercase(model_id)}_{key}.meta.json` files live |
+| `META_DIR`          | `./kv_meta`         | where `{lowercase(model_id)}_{key}.meta.json` files live (the model prefix is filesystem-sanitized) |
 | `META_MAX`          | `10`                | max meta files kept (LRU); 0 = unlimited       |
 | `KV_CLEANUP_INTERVAL_SECS` | `60` (s)      | seconds between periodic KV cache + meta cleanup rounds: per conversation prefix-chain keep the newest `MAX_CHAIN_KEPT_DEPTH` keys (remove the older metas and their KV files) and re-enforce the `META_MAX` LRU bound; 0 = disabled |
 | `MAX_CHAIN_KEPT_DEPTH` | `2`             | newest keys kept per conversation prefix-chain by the periodic cleanup; 0 = disabled |
@@ -215,9 +226,11 @@ and the query string (llama.cpp accepts it in several places depending on the bu
 | `REQUEST_PAYLOAD_DIR` | — | when set, each chat request's raw payload (plus its HTTP headers in a paired `.headers` file) is written to a unique file in this directory as it arrives — before parsing, prefiltering or backend dispatch, so malformed and rejected requests are captured too (the built-in `payload_log` plugin — see [Payload log](#payload-log)) |
 | `ACCOUNTING_DIR` | — | when set, every **finished** request is appended as one compact JSONL usage record (timestamp, method/URI/client, status, model, stream, cache keys, word count, backend/slot, KV restore diagnostics, cache-hit/coalescing/reason, PD fields, request/response bytes, duration, TTFT, generation rate, the backend-reported token counts and the proxy's per-request resource samples) to the daily spool file `{dir}/accounting-YYYY-MM-DD.jsonl` through a bounded non-blocking hand-off — request completion never waits on accounting disk I/O, and a full queue drops records (counted and warned) (the built-in `accounting` plugin, consumed out-of-process by `lpcache-accountant` — see [Usage accounting](#usage-accounting)) |
 | `ACCOUNTING_QUEUE_SIZE` | `4096` | bounded hand-off queue capacity of the accounting spool (records beyond it are dropped and counted; `0`/invalid fall back to the default with a warning; must be >= 1) |
+| `LPCACHE_IDENTITY_FILE` | — | when set, callers are authenticated against a JSON file of **pre-hashed** API keys: every request except the `/_control/` operator routes and the dashboard's own routes requires `Authorization: Bearer <key>` (401 when missing/invalid; the lookup never blocks; raw keys are never stored); tenants are managed at runtime via `/_control/identity/list\|reload\|add\|remove` (revocation without a restart) — see [API Specification §6](docs/api-spec.md#6-caller-identity-optional) |
+| `LPCACHE_IDENTITY_IMPORT_FILE` | — | a startup bootstrap file of identities with raw or pre-hashed keys, merged into the identity file and persisted (raw keys are hashed on load, never stored) |
 | `PREFILTER_BLOCKLIST` | —                 | **legacy** (synthesized into a `keyword` plugin when `PLUGINS` is unset): comma-separated keywords; requests whose message contents contain any are rejected with `400` before the backend (default: no prefilter) |
 | `PREFILTER_CASE_INSENSITIVE` | `true`     | **legacy**: keyword matching is case-insensitive           |
-| `PREFILTER_RESULT_CACHE_DIR` | —          | **legacy** (synthesized into a `result_cache` plugin when `PLUGINS` is unset): cache-result path (`{lowercase(model_id)}_{key}.json` per cache key); fresh same-key requests are answered from the cached backend result before the backend (default: disabled) |
+| `PREFILTER_RESULT_CACHE_DIR` | —          | **legacy** (synthesized into a `result_cache` plugin when `PLUGINS` is unset): cache-result path (`{lowercase(model_id)}_{key}.json` per cache key — the model prefix is filesystem-sanitized); fresh same-key requests are answered from the cached backend result before the backend (default: disabled) |
 | `PREFILTER_RESULT_CACHE_TTL` | `300` (s)    | **legacy**: per-entry result-cache expiry; `0` = never expires |
 | `SAVE_RETRIES` | `3`                 | retries after a failed KV cache save (backend 500 or other error); `0` = no retry |
 | `SAVE_RETRY_DELAY_MS` | `1000` (ms)   | delay between KV cache save retry attempts          |
@@ -241,6 +254,8 @@ Every variable is also available as a command-line flag (see
 `--request-payload-dir` (→ `REQUEST_PAYLOAD_DIR`),
 `--accounting-dir` (→ `ACCOUNTING_DIR`),
 `--accounting-queue-size` (→ `ACCOUNTING_QUEUE_SIZE`),
+`--identity-file` (→ `LPCACHE_IDENTITY_FILE`),
+`--identity-import-file` (→ `LPCACHE_IDENTITY_IMPORT_FILE`),
 `--prefilter-blocklist` (→ `PREFILTER_BLOCKLIST`, legacy),
 `--prefilter-case-insensitive` (→ `PREFILTER_CASE_INSENSITIVE`, legacy),
 `--prefilter-result-cache-dir` (→ `PREFILTER_RESULT_CACHE_DIR`, legacy),
@@ -700,7 +715,7 @@ curl http://127.0.0.1:8081/v1/chat/completions \
 
 The same request in other languages (non-streaming). Full client examples —
 streaming, the operator endpoints, and the dashboard — in every language are in
-the [API Specification §10](docs/api-spec.md#10-client-examples).
+the [API Specification §11](docs/api-spec.md#11-client-examples).
 
 **Python**
 

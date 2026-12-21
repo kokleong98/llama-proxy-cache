@@ -315,7 +315,7 @@ Behaviour and worked examples:
 
 | param | type | default | notes |
 | --- | --- | --- | --- |
-| `dir` * | text | — | cache dir holding the `{lowercase(model_id)}_{key}.json` entries (the KV cache file naming convention; legacy bare `{key}.json` entries are still read and migrated on first access); created on first write |
+| `dir` * | text | — | cache dir holding the `{lowercase(model_id)}_{key}.json` entries (the KV cache file naming convention — the model prefix is filesystem-sanitized; legacy bare `{key}.json` entries are still read and migrated on first access); created on first write |
 | `ttl_secs` | float ≥ 0 | `300` | per-entry expiry; 0 = never expire (the runtime clamps negatives to 0 — the validator rejects them) |
 | `cleanup` | enum | — | only `remove_after_serve` (delete an entry once served); omitted = none, anything else is a startup error |
 | `cache_streaming` | bool | `false` | also cache streaming results and serve them to streaming clients |

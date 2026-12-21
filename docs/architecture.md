@@ -43,15 +43,17 @@ transparently manages their slot KV caches:
   `proxycache` original (documented per module), plus Rust-only
   features: request coalescing, the plugin system, circuit breaker,
   `key_affinity` routing, per-slot last-KV tracking, LRU pruning,
-  model-aware routing, save retries, drain/resume.
+  model-aware routing, save retries, drain/resume, the accounting spool
+  and caller identity management.
 - **Never break serving**: every observability/adapter side-channel
   (logging, result store, dashboard, payload log, accounting) swallows
   its own failures; a cache miss or restore failure degrades to the
   un-cached path, not an error.
 
 **Non-goals.** No token-level cache alignment (hashing is word-based, see
-§11), no multi-tenant isolation, no auth/authn of its own, no shared
-cluster-wide cache store, no request-level routing by generation
+§11), no multi-tenant cache isolation (the optional caller identity
+authenticates and attributes requests, but the cache stays single-tenant),
+no shared cluster-wide cache store, no request-level routing by generation
 parameters.
 
 ## 2. System context
@@ -115,13 +117,14 @@ Cargo workspace, four crates:
 | `meta_store` | — (Rust-only) | in-memory write-through mirror of `META_DIR`: restore-candidate selection, per-slot KV beliefs (`live()`), pinned keys |
 | `kv_cleanup` | — (Rust-only) | periodic cleanup rounds: per conversation-chain depth eviction + `META_MAX` LRU re-enforcement (pin-aware), removing the evicted keys' KV files |
 | `coalesce` | — (Rust-only) | singleflight grouping of concurrent same-key requests |
-| `app` | `app.py` | axum router, request pipeline, streaming pump, log/dashboard middleware |
+| `identity` | — (Rust-only) | caller identity management: pre-hashed API keys (`LPCACHE_IDENTITY_FILE`), the non-blocking request-path lookup (sha256 + snapshot probe) and the control-plane add/remove/reload |
+| `app` | `app.py` | axum router, request pipeline, streaming pump, log/dashboard/accounting middleware + caller-identity gating |
 | `main` | `proxycache.py` | entry point: parse config, load plugins from the registry, wire `AppState`, serve |
 | `procsample` | — (Rust-only) | `/proc` sampling of the proxy's CPU time and disk I/O per request |
 | `mock_backend` | — (test infra) | in-process mock llama-server for integration tests |
 
 `examples/`: `mock_llama` (runnable mock backend), `load_test` (load
-generator). `tests/`: `api.rs` (77 E2E) and `client.rs` (15 HTTP-behavior)
+generator). `tests/`: `api.rs` (93 E2E) and `client.rs` (15 HTTP-behavior)
 integration suites against `MockLlama`.
 
 ## 4. Request lifecycle
@@ -235,22 +238,39 @@ Key invariants:
   `Arc<SlotManager>`, `Arc<SingleFlight>`, and the optional plugin
   instances — `prefilter`, `result_store`, `request_log`, `payload_log`,
   `dashboard`, `accounting` (each `None` = that feature disabled, the
-  default).
+  default), plus the optional `identity` registry (`LPCACHE_IDENTITY_FILE`;
+  `None` = identity checking disabled, the default).
 - Routes: `GET /v1/models`, `POST /v1/chat/completions`, the operator
   `POST /_control/backends/{index}/drain|resume` (always mounted, 404 on
-  out-of-range index) and `POST /_control/meta/pin|unpin` (pin/unpin a
-  cached KV entry against cleanup — body `{"key": "<64-hex>"}`, 404 when
-  the key has no meta file), plus the dashboard's routes when loaded.
-- A single middleware wraps every request (active when a request logger
-  and/or dashboard is loaded): it captures the W3C fields, starts the
+  out-of-range index), `POST /_control/meta/pin|unpin` (pin/unpin a
+  cached KV entry against cleanup — body `{"key": "<64-hex>"}`, 400 unless
+  it is exactly 64 lowercase hex — the key names the meta file under
+  `META_DIR`, 404 when the key has no meta file) and the caller-identity
+  routes `GET /_control/identity/list` +
+  `POST /_control/identity/reload|add|remove` (tenant management when
+  `LPCACHE_IDENTITY_FILE` is set; 503 when disabled), plus the dashboard's
+  routes when loaded.
+- When an identity file is loaded, a second middleware gates every route
+  except `/_control/*` and the dashboard's own routes: a missing or
+  invalid `Authorization: Bearer <api key>` is a `401` (recorded as
+  `missing_api_key` / `invalid_api_key` in the request's pipeline log), a
+  valid key attaches the tenant (id + tags) to the request for
+  attribution. The check is one sha256 + one hashmap probe into an
+  immutable snapshot — never I/O, never blocks; tenants are managed at
+  runtime through `/_control/identity/...` (revocation without a
+  restart).
+- A single middleware wraps every request (active when a request logger,
+  dashboard and/or accounting spool is loaded): it captures the W3C fields, starts the
   `ProcSample`, and wraps the response body so that when the body
   completes (or the client goes away) the attached `PendingRequestLog`'s
   `Drop` builds the `RequestLogRecord` from the W3C fields plus the
   `PipelineLog` the handlers attached via response extensions (model,
   stream, key, word count, backend, slot, restore outcome/candidate, LCP
   ratio, cache-hit, coalesced flag, outcome reason) and dispatches it to
-  the request logger and the dashboard. Dashboard page/stats URIs are
-  excluded from this accounting (they are internal polling).
+  the request logger, the dashboard and the accounting spool. Dashboard
+  page/stats URIs and the `/_control/` operator routes are excluded from
+  this accounting (they are internal/operator traffic, not proxied
+  traffic).
 - Streaming design: a background reader task reads the backend SSE
   stream and pushes raw bytes through a bounded `tokio::sync::mpsc`
   channel into the HTTP response; the channel provides backpressure to a
@@ -276,11 +296,18 @@ Key invariants:
   whichever id the cache is addressed by (first backend's reported id, or
   the request's lowercased `model` under model-aware routing).
 - KV file basename: `{lowercase(model_id)}_{key}` — the model prefix
-  isolates models' caches in a shared slot-save directory, and matches
-  the id hashed into the key so a key always addresses the same filename
-  it was saved under.
+  passes through `sanitize_model_prefix` (lowercase; every character
+  outside `[a-z0-9._-]` becomes `_`; dot runs collapse to one;
+  idempotent, identity on already-safe ids), so a backend reporting its
+  model id as a full path — the default llama-server launch without
+  `--alias` — still yields a filename llama-server accepts instead of
+  `400 Invalid filename`. The prefix isolates models' caches in a shared
+  slot-save directory, and matches the id hashed into the key so a key
+  always addresses the same filename it was saved under (sanitization
+  never changes the key — it is computed over the raw id).
 - Meta files (`{lowercase(model_id)}_{key}.meta.json` in `META_DIR`, the
-  same model-prefixed stem as the KV file basename): `key`, `model_id`,
+  same model-prefixed stem as the KV file basename — sanitized the same
+  way): `key`, `model_id`,
   `prefix_len`, `wpb`, `blocks` (the block-hash list), `timestamp`,
   `pinned` (operator pin, default `false`) — the fingerprint a future
   request's LCP scan compares against. A **pinned** entry is excluded
@@ -619,7 +646,7 @@ reversed; (4) every adapter side-channel is failure-isolated.
 ## 10. Testing architecture
 
 A four-layer pyramid, all runnable with `cargo test --workspace`
-(413 tests incl. 1 doctest + 2 ignored, ~3 s — no real `llama-server`,
+(466 tests incl. 1 doctest + 2 ignored, ~5 s — no real `llama-server`,
 model files, or network access required; the full catalog with per-test
 runnable filters lives in [test-cases/](../test-cases/README.md)):
 
@@ -691,4 +718,4 @@ dedicated tests, cross-referenced in the catalog.
   `lpcache-config` CLI wizard and web UI
 - [docs/use-cases.md](use-cases.md) — scenario-driven use cases
 - [test-cases/README.md](../test-cases/README.md) — 1:1 regression test
-  catalog (413 tests) with per-test runnable filters
+  catalog (466 tests) with per-test runnable filters

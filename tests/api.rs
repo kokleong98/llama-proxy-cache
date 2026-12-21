@@ -5476,6 +5476,167 @@ async fn pin_endpoint_rejects_malformed_body() {
 }
 
 #[tokio::test]
+async fn pin_endpoint_rejects_non_hex_keys() {
+    // The key names the meta file under META_DIR (`locate_meta` joins it
+    // into a path): anything that is not a 64-hex sha256 must be rejected
+    // before it touches disk — a path-style key would otherwise escape
+    // META_DIR (the same class as the KV basename sanitization).
+    let (state, _mock, _td) = make_state(2, None).await;
+    let app = router(state);
+    let hostile: Vec<String> = vec![
+        "../../../tmp/evil".into(),     // traversal
+        "/tmp/evil".into(),             // absolute path
+        "a/b".into(),                   // separator
+        "..".into(),                    // dotdot
+        "a..b".into(),                  // embedded dotdot
+        "z".repeat(64),                 // right length, wrong alphabet
+        "a".repeat(63),                 // too short
+        "a".repeat(65),                 // too long
+        format!("{}g", "a".repeat(63)), // 64 chars, one non-hex
+    ];
+    for key in &hostile {
+        for path in ["/_control/meta/pin", "/_control/meta/unpin"] {
+            let resp = app
+                .clone()
+                .oneshot(post_req(path, &json!({ "key": key })))
+                .await
+                .expect("resp");
+            assert_eq!(resp.status(), 400, "key {key:?} on {path} must be a 400");
+            let v = read_body(resp).await;
+            assert!(
+                v["error"].as_str().is_some(),
+                "key {key:?} must carry an error"
+            );
+        }
+    }
+    // A well-formed 64-hex key passes validation and reaches the disk
+    // logic: no meta file for it -> 404 (not 400).
+    let resp = app
+        .oneshot(post_req(
+            "/_control/meta/pin",
+            &json!({ "key": "f".repeat(64) }),
+        ))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 404);
+}
+
+#[tokio::test]
+async fn path_style_backend_model_id_yields_valid_kv_filenames() {
+    // A backend reporting its model as a full path (llama-server launched
+    // with `-m /data/models/Llama-3.2-1B.gguf`) must still produce
+    // filenames llama-server's fs_validate_filename accepts: the proxy
+    // sanitizes the model prefix (hashing::sanitize_model_prefix). The mock
+    // enforces the same validation rules as the real backend, so an
+    // unsanitized basename would be rejected with 400 here — exactly the
+    // live failure this guards against.
+    let model = "/data/models/Llama-3.2-1B-Instruct-Q8_0.gguf";
+    let kv = tempfile::tempdir().expect("kv dir");
+    let mock = MockLlama::start_with_save_dir(model, kv.path()).await;
+    let td = tempfile::tempdir().expect("meta dir");
+    let cfg = Config::new(
+        vec![BackendConf {
+            url: mock.url(),
+            n_slots: 2,
+            slot_save_path: Some(kv.path().to_string_lossy().into_owned()),
+            kv_cache: true,
+            model_id: None,
+            role: BackendRole::Both,
+        }],
+        100, // words per block
+        500, // big threshold words
+        0.6, // LCP threshold
+        td.path().to_path_buf(),
+        Duration::from_secs(30),
+        "llama.cpp".to_string(),
+        0,
+    );
+    let client = Arc::new(
+        LlamaClient::new(&cfg.backends[0].url, cfg.request_timeout, None).expect("client"),
+    );
+    let clients: Vec<Arc<dyn LlamaBackend>> = vec![Arc::clone(&client) as Arc<dyn LlamaBackend>];
+    // LRU: request 2 lands on the fresh slot (0,1), so its restore is a
+    // real wire call (recorded), not a warm self-restore skip.
+    let sm = Arc::new(
+        SlotManager::new(&cfg.backends, clients.clone()).with_routing_policy(RoutingPolicy::Lru),
+    );
+    let (prefilter, result_store) = load_prefilter(&cfg);
+    let state = AppState {
+        config: Arc::new(cfg),
+        clients,
+        sm,
+        sf: Arc::new(SingleFlight::new()),
+        prefilter,
+        result_store,
+        request_log: None,
+        payload_log: None,
+        dashboard: None,
+        accounting: None,
+        identity: None,
+        meta_store: Arc::new(MetaStore::new()),
+    };
+    let app = router(state);
+
+    // The key is computed over the RAW model id (the path); only the
+    // filename is sanitized.
+    let prefix = format!("promptPath {}", words(518));
+    let key = lpcache::hashing::prefix_key_sha256(&format!("{model}\n{prefix}"));
+    let kv_name = lpcache::hashing::kv_basename(model, &key);
+    let meta_name = lpcache::hashing::meta_basename(model, &key);
+    // Sanity: the sanitized name is what llama-server accepts.
+    assert!(kv_name.starts_with("_data_models_"), "{kv_name}");
+    assert!(!kv_name.contains('/'), "{kv_name}");
+
+    let body = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{ "role": "user", "content": prefix.clone() }]
+    });
+    // Request 1: big -> served, KV saved under the sanitized name (the mock
+    // would 400 on anything else).
+    let resp = app.clone().oneshot(post_json(&body)).await.expect("resp");
+    assert_eq!(resp.status(), 200);
+    let _ = to_bytes(resp.into_body(), usize::MAX).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !mock.state.saves().await.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for save"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let saves = mock.state.saves().await;
+    assert_eq!(saves, vec![(0usize, kv_name.clone())], "saves: {saves:?}");
+    // The KV file landed in the save dir under the sanitized name — and
+    // nothing else (no escape, no second file).
+    assert!(kv.path().join(&kv_name).exists());
+    let mut entries: Vec<String> = std::fs::read_dir(kv.path())
+        .expect("read kv dir")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec![kv_name.clone()], "save dir contents");
+    // The meta file carries the sanitized prefix too.
+    assert!(td.path().join(&meta_name).exists(), "meta {meta_name}");
+
+    // Request 2 (same key): the restore wire call uses the same sanitized
+    // name. LRU sends it to the fresh slot (0,1), hence slot index 1.
+    let resp = app.clone().oneshot(post_json(&body)).await.expect("resp");
+    assert_eq!(resp.status(), 200);
+    let _ = to_bytes(resp.into_body(), usize::MAX).await;
+    let restores = mock.state.restores().await;
+    assert_eq!(
+        restores,
+        vec![(1usize, kv_name.clone())],
+        "restores: {restores:?}"
+    );
+}
+
+#[tokio::test]
 async fn warm_self_restore_skips_save_when_meta_exists() {
     // Single slot: every repeat of the same big request finds its own key
     // already running in the only slot — a warm ("already running") no-op
@@ -6516,7 +6677,10 @@ async fn identity_middleware_gates_requests_and_revokes_without_restart() {
     assert_eq!(resp.status(), 200);
     let body = read_body(resp).await;
     assert_eq!(body["identities"][0]["id"], "team-a");
-    assert_eq!(body["identities"][0]["key_sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        body["identities"][0]["key_sha256"].as_str().unwrap().len(),
+        64
+    );
     assert!(!body.to_string().contains("sk-secret"));
 
     // Bulk import: a list of identities with raw keys in one call.
@@ -6562,7 +6726,11 @@ async fn identity_middleware_gates_requests_and_revokes_without_restart() {
     assert_eq!(resp.status(), 401);
 
     // Revocation without a restart: empty the file, reload, key dies.
-    std::fs::write(&id_path, serde_json::json!({ "identities": [] }).to_string()).unwrap();
+    std::fs::write(
+        &id_path,
+        serde_json::json!({ "identities": [] }).to_string(),
+    )
+    .unwrap();
     let resp = app
         .clone()
         .oneshot(
