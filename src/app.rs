@@ -546,12 +546,18 @@ async fn control_meta_set_pin(
         }
     };
     // The key names the meta file (`locate_meta` joins it into a path
-    // under META_DIR): enforce the documented shape — a 64-hex sha256 —
-    // before it touches disk. Anything else is rejected: a path-style key
-    // (`../..`, an absolute path) would otherwise escape META_DIR — the
-    // same class as the KV basename sanitization
+    // under META_DIR): enforce the documented shape — a 64-char
+    // **lowercase** hex sha256 — before it touches disk. Anything else is
+    // rejected: a path-style key (`../..`, an absolute path) would
+    // otherwise escape META_DIR, and an uppercase key (no code path ever
+    // produces one — hashes are lowercase hex) would otherwise slip past
+    // the shape check and reach the disk lookup as a 404 instead of the
+    // documented 400. Same class as the KV basename sanitization
     // (`hashing::sanitize_model_prefix`).
-    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if key.len() != 64
+        || !key.bytes().all(|b| b.is_ascii_hexdigit())
+        || key.bytes().any(|b| b.is_ascii_uppercase())
+    {
         return (
             StatusCode::BAD_REQUEST,
             axum::Json(json!({ "error": "body must be {\"key\": \"<64-hex sha256>\"}" })),

@@ -5478,7 +5478,8 @@ async fn pin_endpoint_rejects_malformed_body() {
 #[tokio::test]
 async fn pin_endpoint_rejects_non_hex_keys() {
     // The key names the meta file under META_DIR (`locate_meta` joins it
-    // into a path): anything that is not a 64-hex sha256 must be rejected
+    // into a path): anything that is not a 64-char lowercase-hex sha256
+    // must be rejected
     // before it touches disk — a path-style key would otherwise escape
     // META_DIR (the same class as the KV basename sanitization).
     let (state, _mock, _td) = make_state(2, None).await;
@@ -5490,6 +5491,7 @@ async fn pin_endpoint_rejects_non_hex_keys() {
         "..".into(),                    // dotdot
         "a..b".into(),                  // embedded dotdot
         "z".repeat(64),                 // right length, wrong alphabet
+        "A".repeat(64),                 // right length, uppercase hex (documented 400)
         "a".repeat(63),                 // too short
         "a".repeat(65),                 // too long
         format!("{}g", "a".repeat(63)), // 64 chars, one non-hex

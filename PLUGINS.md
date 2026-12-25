@@ -619,7 +619,7 @@ Each of the following is a complete `PLUGINS` value (set it as `PLUGINS='…'` o
 
 ## 6. Live validation (Llama-3.2-1B)
 
-This section records a real end-to-end run. The backend was a local **Llama-3.2-1B-Instruct** (Q4_K_M) served by `llama-server`; the proxy was `lpcache 0.8.0`. All commands and outputs below are from that run.
+This section records a real end-to-end run. The backend was a local **Llama-3.2-1B-Instruct** (Q4_K_M) served by `llama-server`; the proxy was `lpcache 0.8.0`. All commands and outputs below are from that run. For a later, larger **CPU-only** run on `lpcache 0.15.0` — a 500-request load test with the full observability stack and caller identity — see [§6.8](#68-scale-run-on-cpu-lpcache-0150).
 
 ### 6.1 Setup
 
@@ -776,6 +776,53 @@ The `counters` object reflects the run's traffic (after the tests above):
 
 `client_errors` counts the `400` keyword rejections; `cache_hits` counts the `result_cache` serves. The `resources` object is the proxy's **own** process usage: `cpu_ms` and the disk bytes read/written are per-request deltas summed (the backend's KV I/O is not included), while `ram_max_bytes` / `peak_ram_bytes` are point-in-time gauges (the largest resident size and the peak resident size seen across the counted requests). The `proxy` key carries the live `ProxyStatus` (backends, slots, circuit breakers, meta files, in-flight). `kv_cache` carries the per-key restore/save counters behind the KV Cache tab, and a `?since=<unix secs>` query adds a `range` key with the counters scoped to that time range (absent = all time). The dashboard's own page/stats requests are excluded, so polling never inflates these numbers.
 
+### 6.8 Scale run on CPU (lpcache 0.15.0)
+
+A later, larger run of the same stack — this time **CPU-only** (every GPU
+on the box was occupied) under a 500-request load test, with the full
+plugin set including caller identity, payload logging and accounting. The
+run is reproducible with the committed harness
+([`tests/live/`](tests/live/README.md)); the numbers below are from
+2026-12-21.
+
+**Setup.** Backend: Llama-3.2-1B-Instruct **Q8_0** on `llama-server` :8099
+with `-ngl 0 -np 4 -c 8192 --api-key 777 --slot-save-path <dir> --no-ui`,
+the model given as a **full path** — the backend then reports a path-style
+model id, exactly the case the KV-filename sanitization
+(`hashing::sanitize_model_prefix`) has to cope with. Proxy: `lpcache
+0.15.0` on :8085 with `keyword`, `result_cache`, `request_log`,
+`payload_log`, `dashboard`, `accounting` and **caller identity** (two
+tenants), `COALESCE_REQUESTS=true`, on a 64-thread EPYC 7452.
+
+**Load test — 500 requests @ concurrency 4** (short unique prompts, so
+every request is a cache miss and full backend work; 250 per tenant):
+
+| metric | value |
+|---|---|
+| result | **500/500 HTTP 200, 0 errors** in 35.4 s (**14.12 req/s**) |
+| latency | min 0.222 / avg 0.283 / p50 0.257 / p95 0.370 / p99 0.743 / max 0.825 s |
+| correctness | 500 unique completion ids; tenant split exactly 250/250 |
+
+**Targeted regression — all PASS:** identity 401 (missing) / 401 (invalid)
+/ 200 (valid); keyword 400 case-insensitive + clean 200; result_cache
+miss 0.396 s → hit 0.0019 s with the same completion id; big request
+(602 words) → KV **and** meta files written with sanitized filenames;
+pin 200 / unpin 200; traversal and short pin keys 400.
+
+**Coalescing (live):** a slow leader (backend 0, slot 3, 5.433 s) and its
+follower — backend `-`, slot `-` (no backend call, no slot acquired),
+4.751 s — both returning the same completion id.
+
+**Invariants at scale:** llama-server logged **0** `Invalid filename`
+errors; all 505 result-cache entries, 1024 payload files (payload + paired
+headers) and the KV/meta filenames were filesystem-sanitized; 515
+accounting records and 515 XLF rows carried tenant attribution.
+
+**Final dashboard counters:** total 515 · ok 511 · **server_errors 0** ·
+cache_hits 4 · coalesced_followers 1 · big_requests 4 · restored 1 · avg
+prefill 260.7 tok/s · avg gen 17.5 tok/s. The 4 `client_errors` are the
+intentional negative tests (keyword/pin rejections).
+
 ---
 
-*Validated against `lpcache 0.8.0` + Llama-3.2-1B-Instruct (Q4_K_M) on `llama-server`, 2026-11-09; page size re-verified against `lpcache 0.11.0`, 2026-11-19, and `lpcache 0.12.0`, 2026-11-25.*
+*Validated against `lpcache 0.8.0` + Llama-3.2-1B-Instruct (Q4_K_M) on `llama-server`, 2026-11-09; page size re-verified against `lpcache 0.11.0`, 2026-11-19, and `lpcache 0.12.0`, 2026-11-25; the §6.8 scale run against `lpcache 0.15.0` + Llama-3.2-1B-Instruct (Q8_0), CPU-only, 2026-12-21.*

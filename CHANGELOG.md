@@ -33,9 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cumulative aggregates into queryable `model_stats` / `day_stats` /
   `accountant_meta` tables — whole-row upserts mirroring the JSON
   snapshot, schema versioned via `accountant_meta`.
-- GitHub Actions CI workflow (`.github/workflows/ci.yml`): rustfmt check,
-  clippy (`--workspace --all-targets -- -D warnings`), and the full test
-  suite (`cargo test --workspace`) on every push and pull request.
+- GitHub Actions CI workflow (`.github/workflows/ci.yml`): clippy
+  (`--workspace --all-targets -- -D warnings`) and the full test suite
+  (`cargo test --workspace`) on every push and pull request — no rustfmt
+  gate (the tree is not rustfmt-formatted and the repo carries no
+  `rustfmt.toml`).
 - **Caller identity management** (opt-in, `LPCACHE_IDENTITY_FILE` /
   `--identity-file`): requests are authenticated against a JSON file of
   **pre-hashed** API keys (`Authorization: Bearer <key>`; the lookup is
@@ -52,6 +54,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the file from raw or pre-hashed entries (merged + persisted at
   startup). Full endpoint reference: [API Specification
   §6](docs/api-spec.md#6-caller-identity-optional).
+- A committed **live-regression harness** (`tests/live/`): reproducible
+  end-to-end runs against a real `llama-server` + model (CPU-only by
+  default) — `start-server.sh` / `start-proxy.sh` (full built-in plugin
+  stack + two **ephemeral** identity tenants + coalescing; raw tenant keys
+  are generated per run and stay in the gitignored artifacts dir, the
+  identity file carries pre-hashed keys only), `regression.sh` (identity
+  401/200, dashboard, keyword 400, result_cache miss→hit, big-request
+  filename sanitization, pin/unpin + key-validation negatives),
+  `coalesce.py` (slow-leader/follower proof via the dashboard counters)
+  and `loadtest.py` (parameterized threaded load test, stdlib only).
+  Usage: [`tests/live/README.md`](tests/live/README.md).
 
 ### Changed
 
@@ -74,6 +87,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `POST /_control/meta/pin|unpin` rejects any key that is not exactly 64
   lowercase hex characters before it touches disk; the `payload_log`
   filename's key fragment is filtered to `[A-Za-z0-9._-]`.
+- Docs: `PLUGINS.md` §6 records the 0.15.0 CPU-only 500-request scale run
+  (§6.8, reproduced by the new `tests/live/` harness); the developer guide
+  points at it.
+
+### Fixed
+
+- `lpcache-accountant`: removed a redundant `.map(|s| s)` in `consume`
+  (`clippy::map_identity`), so `cargo clippy --workspace --all-targets --
+  -D warnings` passes clean again (the CI workflow above gates on it).
+- `POST /_control/meta/pin|unpin` key validation now enforces the
+  documented **lowercase** hex form: a 64-char key containing `A`–`F`
+  previously passed the shape check and reached the disk lookup (a 404);
+  it is now a 400 like every other malformed key.
 
 ## [0.14.0] - 2026-12-08
 

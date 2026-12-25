@@ -677,7 +677,7 @@ pub fn consume(
     out: &mut Aggregates,
 ) -> Result<ConsumeStats, String> {
     let mut rows = Vec::new();
-    consume_with_rows(dir, state, out, &mut rows).map(|s| s)
+    consume_with_rows(dir, state, out, &mut rows)
 }
 
 /// Like [`consume`], but also collects one [`RequestRow`] per parsed record
