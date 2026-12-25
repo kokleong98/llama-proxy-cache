@@ -197,7 +197,7 @@ BACKENDS='[
 - Each model's traffic only runs on its own backend; `GET /v1/models`
   lists the configured ids.
 - KV caches are isolated per model: cache keys hash the model id in and
-  KV files are named `{lowercase(model_id)}_{key}`, so models never
+  KV files are named `{lowercase(model_id)}_{key}` (the model prefix is filesystem-sanitized), so models never
   restore each other's KV state.
 
 **Caveats.** When model-aware routing is off (no `model_id` anywhere), all

@@ -29,7 +29,7 @@
 //! assert_eq!(prefilter.name(), "keyword");
 //! ```
 
-use crate::api::{Dashboard, LlamaBackend, PayloadLogger, Prefilter, RequestLogger};
+use crate::api::{Accounting, Dashboard, LlamaBackend, PayloadLogger, Prefilter, RequestLogger};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -141,6 +141,16 @@ pub trait PluginFactory: Send + Sync {
         &self,
         params: &Value,
     ) -> Result<Option<Arc<dyn PayloadLogger>>, PluginError> {
+        let _ = params;
+        Ok(None)
+    }
+
+    /// Build a usage-accounting adapter, or `Ok(None)` when this plugin
+    /// does not provide one.
+    fn create_accounting(
+        &self,
+        params: &Value,
+    ) -> Result<Option<Arc<dyn Accounting>>, PluginError> {
         let _ = params;
         Ok(None)
     }
@@ -295,6 +305,27 @@ impl Registry {
         factory.create_payload_logger(&spec.params)
     }
 
+    /// Instantiate the spec's plugin as a usage-accounting adapter.
+    ///
+    /// Returns `Ok(None)` when the plugin is registered but does not
+    /// provide an accounting adapter (an accounting spec mixed into a
+    /// prefilter list, or vice versa — the loaders skip such specs);
+    /// `Err(PluginError::UnknownPlugin)` when no plugin is registered
+    /// under the spec's name at all.
+    pub fn create_accounting(
+        &self,
+        spec: &PluginSpec,
+    ) -> Result<Option<Arc<dyn Accounting>>, PluginError> {
+        let factory = self
+            .factories
+            .lock()
+            .expect("plugin registry poisoned")
+            .get(&spec.name)
+            .cloned()
+            .ok_or_else(|| PluginError::UnknownPlugin(spec.name.clone()))?;
+        factory.create_accounting(&spec.params)
+    }
+
     /// Instantiate the spec's plugin as a dashboard adapter.
     ///
     /// Returns `Ok(None)` when the plugin is registered but does not
@@ -429,6 +460,36 @@ pub fn load_payload_loggers(
     Ok(logger)
 }
 
+/// Load the usage-accounting plugin from `specs`: the first spec whose
+/// plugin provides an accounting adapter (zero specs of that kind →
+/// `Ok(None)` = accounting disabled). Specs for other adapter kinds are
+/// skipped; an unknown plugin name is an error, as is a second
+/// accounting spec.
+pub fn load_accounting(
+    registry: &Registry,
+    specs: &[PluginSpec],
+) -> Result<Option<Arc<dyn Accounting>>, PluginError> {
+    if specs.is_empty() {
+        return Ok(None);
+    }
+    let mut accounting: Option<Arc<dyn Accounting>> = None;
+    for spec in specs {
+        // Specs for other adapter kinds (e.g. a prefilter) return None —
+        // skip.
+        let Some(a) = registry.create_accounting(spec)? else {
+            continue;
+        };
+        if accounting.is_some() {
+            return Err(PluginError::BadParams {
+                name: spec.name.clone(),
+                message: "only one accounting plugin is supported".to_string(),
+            });
+        }
+        accounting = Some(a);
+    }
+    Ok(accounting)
+}
+
 /// Load the dashboard plugin from `specs`: the first spec whose plugin
 /// provides a dashboard (zero specs of that kind → `Ok(None)` = the
 /// dashboard is disabled). Specs for other adapter kinds are skipped; an
@@ -494,12 +555,28 @@ mod tests {
         PluginSpec::new("payload_log", json!({ "dir": dir }))
     }
 
+    /// `Result::expect` needs `T: Debug`; `dyn Accounting` is not `Debug`,
+    /// so match instead (mirrors `logger_of`).
+    fn accounting_of(
+        r: Result<Option<Arc<dyn Accounting>>, PluginError>,
+    ) -> Option<Arc<dyn Accounting>> {
+        match r {
+            Ok(v) => v,
+            Err(e) => panic!("expected Ok: {e}"),
+        }
+    }
+
+    fn accounting_spec(dir: &str) -> PluginSpec {
+        PluginSpec::new("accounting", json!({ "dir": dir }))
+    }
+
     #[test]
     fn with_builtins_registers_all_builtin_plugins() {
         let reg = Registry::with_builtins();
         assert_eq!(
             reg.names(),
             vec![
+                "accounting".to_string(),
                 "chain".to_string(),
                 "dashboard".to_string(),
                 "keyword".to_string(),
@@ -587,6 +664,46 @@ mod tests {
         assert!(matches!(err, PluginError::BadParams { .. }));
         // an unknown plugin name is an error,
         let err = match load_payload_loggers(
+            &reg,
+            &[PluginSpec {
+                name: "missing".to_string(),
+                params: Value::Object(Default::default()),
+            }],
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("expected an error"),
+        };
+        assert!(matches!(err, PluginError::UnknownPlugin(_)));
+    }
+
+    #[test]
+    fn load_accounting_zero_one_many() {
+        let reg = Registry::with_builtins();
+        // zero specs -> no accounting adapter (the default)
+        assert!(accounting_of(load_accounting(&reg, &[])).is_none());
+        // one spec -> that adapter; specs of other kinds are skipped
+        let specs = vec![
+            keyword_spec("a"),
+            accounting_spec("/tmp/accounting"),
+            PluginSpec::new("request_log", json!({ "path": "req.log" })),
+        ];
+        let Some(a) = accounting_of(load_accounting(&reg, &specs)) else {
+            panic!("expected an accounting adapter");
+        };
+        assert_eq!(a.name(), "accounting");
+        // a known non-accounting plugin is skipped (no adapter at all),
+        assert!(accounting_of(load_accounting(&reg, &[keyword_spec("a")])).is_none());
+        // a second accounting spec is an error,
+        let err = match load_accounting(
+            &reg,
+            &[accounting_spec("/tmp/a"), accounting_spec("/tmp/b")],
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("expected an error"),
+        };
+        assert!(matches!(err, PluginError::BadParams { .. }));
+        // an unknown plugin name is an error,
+        let err = match load_accounting(
             &reg,
             &[PluginSpec {
                 name: "missing".to_string(),

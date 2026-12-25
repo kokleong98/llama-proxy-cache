@@ -348,6 +348,98 @@ async fn chat_handler(
     resp
 }
 
+/// llama-server's `fs_validate_filename` (`common/common.cpp`), the check
+/// `handle_slots_save`/`handle_slots_restore`
+/// (`tools/server/server-context.cpp`) apply to the body's `filename`,
+/// rejecting violations with HTTP 400 `{"error": {"message": "Invalid
+/// filename", ...}}`. The mock enforces the same rules so a proxy bug that
+/// produces an invalid basename (e.g. an unsanitized model id with path
+/// separators) fails in the mock suite exactly like it fails against the
+/// real backend. `allow_subdirs` is false (the server's default), so `/`
+/// and `\` are rejected too.
+///
+/// The Unicode-specific rejections of the C++ original (overlong UTF-8
+/// encodings, surrogate codepoints, codepoints above 0x10FFFF) cannot
+/// occur in a Rust `String` — invalid UTF-8 never reaches the handler —
+/// so only the character rules are mirrored here. Returns `Err(reason)`
+/// for a rejected name.
+fn validate_slot_filename(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("empty filename");
+    }
+    if name.len() > 255 {
+        return Err("filename longer than 255 bytes");
+    }
+    if name == "." {
+        return Err("filename is \".\"");
+    }
+    if name.contains("..") {
+        return Err("filename contains \"..\"");
+    }
+    if name.starts_with(' ') || name.ends_with(' ') || name.ends_with('.') {
+        return Err("leading/trailing space or trailing '.'");
+    }
+    for c in name.chars() {
+        if c <= '\u{1f}'
+            || c == '\u{7f}'
+            || ('\u{80}'..='\u{9f}').contains(&c)
+            || matches!(
+                c,
+                ':' | '*' | '?' | '"' | '<' | '>' | '|' | '/' | '\\'
+                    | '\u{ff0e}' // fullwidth full stop (period equivalent)
+                    | '\u{2215}' // division slash
+                    | '\u{2216}' // set minus (backslash equivalent)
+                    | '\u{fffd}' // replacement character
+                    | '\u{feff}' // byte order mark
+            )
+        {
+            return Err("forbidden character");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn validate_slot_filename_mirrors_llama_server_rules() {
+    // valid: the shapes the proxy produces (sanitized basename, bare key)
+    for ok in [
+        "backend-model_0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "_data_models_llama-3.2-1b.gguf_0123456789abcdef",
+        "a.b-c_d",
+    ] {
+        assert!(validate_slot_filename(ok).is_ok(), "{ok:?}");
+    }
+    // rejected: exactly the classes fs_validate_filename rejects
+    for bad in [
+        "",                          // empty
+        "..",                        // dotdot
+        "a..b",                      // embedded dotdot
+        ".",                         // bare dot
+        "a b ",                      // trailing space
+        " a",                        // leading space
+        "trailing.",                 // trailing dot
+        &"x".repeat(256),            // over 255 bytes
+        "/data/models/llama.gguf_k", // path separators
+        "a\\b",                      // backslash
+        "a:b",                       // colon
+        "a*b?c\"d<e>f|g",            // the other illegal characters
+        "ctrl\u{1f}char",            // C0 control
+        "\u{7f}del",                 // DEL
+        "\u{80}c1",                  // C1 control
+        "full\u{ff0e}width",         // fullwidth full stop
+        "div\u{2215}slash",          // division slash
+        "set\u{2216}minus",          // set minus
+        "\u{fffd}replacement",       // replacement character
+        "\u{feff}bom",               // BOM
+    ] {
+        assert!(
+            validate_slot_filename(bad).is_err(),
+            "{bad:?} must be rejected"
+        );
+    }
+}
+
 async fn slot_handler(
     State(st): State<Arc<MockState>>,
     Path(slot_id): Path<usize>,
@@ -383,6 +475,24 @@ async fn slot_handler(
         }
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
+    // llama-server validates the filename before doing anything else
+    // (`handle_slots_save`/`handle_slots_restore` -> `fs_validate_filename`
+    // -> 400 "Invalid filename"); the mock enforces the same rules so an
+    // invalid basename fails here exactly like it fails against the real
+    // backend. The attempt is recorded above, so a failing test can still
+    // see what the proxy sent.
+    if validate_slot_filename(&filename).is_err() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({
+                "error": {
+                    "message": "Invalid filename",
+                    "type": "invalid_request_error"
+                }
+            })),
+        )
+            .into_response();
+    }
     let code = StatusCode::from_u16(if status == 0 { 200 } else { status })
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     if action == "save"

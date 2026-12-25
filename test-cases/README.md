@@ -8,40 +8,41 @@ documents every test with its exact runnable filter, sync/async kind and
 source line, plus the module's fixtures/helpers, how to run just that
 module, and a coverage map of the surface it exercises.
 
-**Total: 325 test cases** — 139 lpcache unit + 84 lpcache-plugins
-unit + 87 API integration + 15 client integration.
+**Total: 337 test cases** — 144 lpcache unit + 85 lpcache-plugins
+unit + 93 API integration + 15 client integration.
 
 | # | Suite | Location | Tests | Kinds |
 |---|-------|----------|-------|-------|
-| 1 | [Configuration (env vars, CLI, precedence, `PLUGINS` specs)](01-configuration.md) | `src/config.rs` | 45 | 45 sync |
+| 1 | [Configuration (env vars, CLI, precedence, `PLUGINS` specs)](01-configuration.md) | `src/config.rs` | 49 | 49 sync |
 | 2 | [Prefilter plugins (keyword, chain)](02-prefilter-plugins.md) | `plugins/src/builtin/keyword.rs`, `chain.rs` | 14 | 10 async + 4 sync |
-| 3 | [Hashing, meta files, pruning](03-hashing.md) | `src/hashing.rs` | 33 | 33 sync |
+| 3 | [Hashing, meta files, pruning](03-hashing.md) | `src/hashing.rs` | 34 | 34 sync |
 | 4 | [Request coalescing (`SingleFlight`)](04-coalescing.md) | `src/coalesce.rs` | 5 | 3 sync + 2 async |
 | 5 | [llama backend client plugin](05-llama-backend-plugin.md) | `plugins/src/builtin/llama.rs` | 5 | 4 sync + 1 async |
 | 6 | [Slot management (selection, locks, breaker, drain, PD pools)](06-slot-management.md) | `src/slot_manager.rs` | 52 | 52 async |
-| 7 | [API end-to-end (proxy ↔ mock llama.cpp)](07-api-e2e.md) | `tests/api.rs` | 87 | 87 async |
+| 7 | [API end-to-end (proxy ↔ mock llama.cpp)](07-api-e2e.md) | `tests/api.rs` | 93 | 93 async |
 | 8 | [Backend client — HTTP behavior](08-backend-client.md) | `tests/client.rs` | 15 | 15 async |
 | 9 | [Result cache plugin](09-result-cache-plugin.md) | `plugins/src/builtin/result_cache.rs` | 23 | 12 sync + 11 async |
-| 10 | [Plugin registry (specs, loading, chaining)](10-plugin-registry.md) | `plugins/src/registry.rs` | 11 | 11 sync |
+| 10 | [Plugin registry (specs, loading, chaining)](10-plugin-registry.md) | `plugins/src/registry.rs` | 12 | 12 sync |
 | 11 | [Request log plugin (W3C-XLF format, rotation)](11-request-log-plugin.md) | `plugins/src/builtin/request_log.rs` | 14 | 14 sync |
 | 12 | [Qwen guard prefilter (Qwen3Guard-Gen safety check)](12-qwen-guard-plugin.md) | `plugins/src/builtin/qwen_guard.rs` | 17 | 8 sync + 9 async |
 | 13 | [KV file lock (per-basename save/restore serialization)](13-kv-file-lock.md) | `src/kv_file_lock.rs` | 4 | 4 async |
 
-The module pages catalog 325 of the 415 tests; the remaining 90 (the
-`kv_cleanup` chain-eviction + periodic-cleanup, `meta_store`
-in-memory-mirror and `procsample` /proc-parsing lpcache unit tests, the
+The module pages catalog 337 of the 468 tests; the remaining 131 (the
+`identity` caller-auth, `kv_cleanup` chain-eviction + periodic-cleanup,
+`meta_store` in-memory-mirror, `mock_backend` filename-validation and
+`procsample` /proc-parsing lpcache unit tests, the `accounting`,
 `dashboard` and `payload_log` plugin unit tests — none with a dedicated
-module page — plus the 31 `lpcache-config` configurator unit tests, 1
-doctest and 2 ignored doc tests) run in the same suites under
-`cargo test --workspace`.
+module page — plus the 31 `lpcache-config` configurator unit tests, 23
+`lpcache-accountant` unit tests, 1 doctest and 2 ignored doc tests) run
+in the same suites under `cargo test --workspace`.
 
 ## How to run
 
 ```sh
-cargo test --workspace        # full regression suite (413 tests incl. 1 doctest + 2 ignored, ~3 s)
-cargo test --lib              # 163 lpcache unit tests only
-cargo test -p lpcache-plugins # 116 plugin library unit tests
-cargo test --test api         # 87 API integration tests
+cargo test --workspace        # full regression suite (466 passing + 2 ignored, incl. 1 doctest, ~5 s)
+cargo test --lib              # 176 lpcache unit tests only
+cargo test -p lpcache-plugins # 127 plugin library unit tests
+cargo test --test api         # 93 API integration tests
 cargo test --test client      # 15 client integration tests
 cargo test -p lpcache-config  # 31 configurator unit tests
 cargo test <name-substring>   # run a single test by name filter
@@ -53,7 +54,11 @@ tests (e.g. `cargo test --lib config::tests`).
 
 Integration tests start `MockLlama` — an in-process mock of the llama.cpp
 server (`src/mock_backend.rs`) on free localhost ports — so the suite needs
-no real `llama-server`, model files, or network access.
+no real `llama-server`, model files, or network access. The mock also
+mirrors llama-server's KV filename rules: its slot endpoints reject an
+invalid `filename` with `400 Invalid filename` exactly like the real server
+(`validate_slot_filename`), so filename regressions surface in the suite
+instead of only in production.
 
 ## Coverage notes
 
@@ -76,19 +81,23 @@ client-disconnect behaviour.
 | Startup corrupt-meta scan (`STARTUP_CLEANUP_KV`) | `clean_corrupt_meta_*` (unit), `startup_scan_*` (E2E) |
 | Concurrent-request coalescing (Rust-only feature) | 5 unit + 6 E2E coalesce tests |
 | Prefilter plugins (Rust-only feature) | 14 plugin unit tests (keyword 11, chain 3) + 8 E2E prefilter tests |
-| Result cache plugin (Rust-only feature) | 20 plugin unit + 8 E2E tests (7 result-cache, incl. `cache_streaming` and `no-cache` header bypass + 1 blocklist-over-cache chain) |
+| Result cache plugin (Rust-only feature) | 23 plugin unit + 8 E2E tests (7 result-cache, incl. `cache_streaming` and `no-cache` header bypass + 1 blocklist-over-cache chain) |
 | Plugin system (`PLUGINS` env/flag, `lpcache-plugins` registry) | 6 `PLUGINS` config tests + 10 registry tests + 8 plugin `factory_*` tests; E2E state is built via `load_prefilters` / `load_request_loggers` |
 | Per-backend `kv_cache` flag (Rust-only feature) | `backends_kv_cache_flag` (config), `acquire_excluding_respects_kv_flag` / `restore_prefers_kv_enabled_backend` / `restore_skipped_when_no_kv_enabled_backend` (unit), `kv_cache_disabled_backend_never_saves_or_restores` / `kv_cache_disabled_backend_skips_stream_save` / `kv_restore_prefers_kv_enabled_backend` (E2E) |
 | Skip redundant restores — per-slot last-KV tracking (Rust-only feature) | `restore_skipped_when_slot_already_running_key` / `save_updates_last_kv_tracking` / `failed_restore_forgets_last_kv_tracking` (unit) + the E2E assertions in `dead_backend_traffic_fails_over_to_live_backend`, `kv_restore_prefers_kv_enabled_backend`, `restore_works_after_prune_and_pruned_key_falls_back`, `restore_touches_lru_timestamp_so_prune_keeps_hot_entry` and `restore_rejected_cleans_up_stale_meta` |
 | Request log (`REQUEST_LOG*` env/flags or a `request_log` spec in `PLUGINS`, Rust-only feature) | 3 config tests + 14 plugin unit tests (section 11) + 5 E2E tests (`request_log_writes_xlf_record` — incl. the performance fields, `request_log_stream_request_counts_delivered_bytes`, `request_log_logs_failed_request_without_pipeline`, `request_log_rotates_and_bounds_keep`, `request_log_stream_writes_perf_fields`) |
-| Dashboard plugin (`dashboard` spec in `PLUGINS`, Rust-only feature) | 22 plugin unit tests (counters — incl. the process resource metrics (CPU ms / disk bytes / peak RAM), the `?backend` filter (index scopes + the `cached`, `coalesced` and `coalesced_groups` scopes), per-scope recent rings, the series percentiles (per-request and overall p50/p95, incl. the coarsening merge), `?since` range scoping, bucket pruning/coarsening, chart rendering, the backends table's drain flag, self-contained HTML) + 7 E2E tests |
+| Dashboard plugin (`dashboard` spec in `PLUGINS`, Rust-only feature) | 25 plugin unit tests (counters — incl. the process resource metrics (CPU ms / disk bytes / peak RAM), the `?backend` filter (index scopes + the `cached`, `coalesced` and `coalesced_groups` scopes), per-scope recent rings, the series percentiles (per-request and overall p50/p95, incl. the coarsening merge), `?since` range scoping, bucket pruning/coarsening, chart rendering, the backends table's drain flag, self-contained HTML) + 7 E2E tests |
 | KV cache save auto-retry (`SAVE_RETRIES` / `SAVE_RETRY_DELAY_MS`, Rust-only feature) | `save_after_retries_until_success`, `save_after_retries_exhausted_propagates_error`, `save_after_retries_exhausted_500_returns_false`, `save_after_no_retry_when_retries_disabled` (unit), `save_retry_env_and_cli` (config) |
 | Upstream abort on client cancel/disconnect | `nonstream_client_cancel_aborts_upstream`, `stream_client_cancel_aborts_upstream_over_tcp` |
 | Model-aware routing (per-backend `model_id`, Rust-only feature) | `backends_model_id_parsed_and_routing_enabled` / `backends_model_id_mixed_is_validation_error` (config), `model_routing_picks_only_matching_backend` / `model_routing_unknown_model_has_no_eligible_slot` / `model_routing_restore_lands_on_matching_backend` / `model_routing_down_matching_backend_fails` / `model_routing_excluding_respects_model` / `model_routing_save_filename_prefix` / `no_model_ids_every_backend_eligible` (unit), `multi_model_routes_by_request_model` / `multi_model_unknown_model_is_404` / `multi_model_lists_configured_ids` / `multi_model_cache_isolated_per_model` (E2E) |
 | KV save skip (`SKIP_SAVE_ON_SELF_RESTORE` / `SKIP_SAVE_SIMILARITY_TH`, Rust-only feature) | `skip_save_on_self_restore_flag` (config), `block_similarity_prefix_share_of_request_blocks` (unit), `self_restore_skips_the_kv_save_by_default` / `skipped_save_writes_no_meta_to_disk_or_store` / `warm_self_restore_skips_save_when_meta_exists` / `warm_self_restore_heals_missing_meta` / `skip_save_similarity_th_skips_high_similarity_extension` / `skip_save_similarity_th_equality_skips` / `skip_save_similarity_th_zero_keeps_always_save` (E2E) |
-| KV-cache pin control (`POST /_control/meta/pin|unpin`, Rust-only feature) | `set_pinned_roundtrip_and_missing_key` / `meta_without_pinned_field_deserializes_unpinned` / `prune_meta_never_removes_pinned_and_excludes_them_from_bound` (unit), `pin_endpoint_protects_entry_from_lru_prune` / `pin_endpoint_rejects_malformed_body` / `dashboard_kv_cache_rows_carry_the_full_key_for_pin_control` (E2E) |
-| Payload-log plugin (`REQUEST_PAYLOAD_DIR` / a `payload_log` spec, Rust-only feature) | `request_payload_dir_env_and_spec` / `request_payload_dir_cli` (config), `load_payload_loggers_zero_one_many` (registry), `payload_log_writes_one_file_per_request` (E2E) |
+| KV-cache pin control (`POST /_control/meta/pin|unpin`, Rust-only feature) | `set_pinned_roundtrip_and_missing_key` / `meta_without_pinned_field_deserializes_unpinned` / `prune_meta_never_removes_pinned_and_excludes_them_from_bound` (unit), `pin_endpoint_protects_entry_from_lru_prune` / `pin_endpoint_rejects_malformed_body` / `pin_endpoint_rejects_non_hex_keys` (non-64-hex keys are rejected with 400 before any disk access) / `dashboard_kv_cache_rows_carry_the_full_key_for_pin_control` (E2E) |
+| Payload-log plugin (`REQUEST_PAYLOAD_DIR` / a `payload_log` spec, Rust-only feature) | `request_payload_dir_env_and_spec` / `request_payload_dir_cli` (config), `load_payload_loggers_zero_one_many` (registry), `log_payload_key_fragment_is_filesystem_safe` (plugin unit), `payload_log_writes_one_file_per_request` (E2E) |
+| Accounting plugin (`ACCOUNTING_DIR` / an `accounting` spec, Rust-only feature) | 2 config tests + 1 registry test (`load_accounting_zero_one_many`) + 8 plugin unit tests (no dedicated module page) + 3 E2E tests (`accounting_spool_writes_jsonl_records`, `accounting_skips_operator_control_routes`, `accounting_records_kv_restore_and_resource_fields`) |
+| Caller identity (`LPCACHE_IDENTITY_FILE` / `--identity-file`, Rust-only feature) | 2 config tests (`identity_file_cli_and_env`, `identity_import_file_cli_and_env`), 7 `identity` unit tests (no dedicated module page) + 1 E2E test (`identity_middleware_gates_requests_and_revokes_without_restart`) |
+| Filesystem-safe cache filenames (request/backend-derived strings — 2026-12-21 hardening) | `kv_basename_sanitizes_path_style_model_ids` (hashing unit), `validate_slot_filename_mirrors_llama_server_rules` (mock-backend unit), `log_payload_key_fragment_is_filesystem_safe` (payload_log unit), `entry_name_follows_the_kv_convention` (result-cache unit, path-style assert), `pin_endpoint_rejects_non_hex_keys` + `path_style_backend_model_id_yields_valid_kv_filenames` (E2E) |
 | PD disaggregation (per-backend `role`, `PD_*` flags, Rust-only feature) | `pd_pools_are_role_filtered` / `pd_kv_disabled_backend_excluded_from_its_pool` / `pd_pool_and_shared_nonempty_flags` / `pd_empty_pool_falls_open_to_fused_acquire` / `pd_role_accessor_reports_each_backend` (unit), `pd_disagg_prefills_then_decodes_with_kv_transfer` / `pd_fused_mode_matches_legacy_big_request` (E2E) |
+**Suite health (2026-12-21).** 466/466 passing + 2 ignored, clippy clean, ~5 s wall clock. On 2026-12-21 the catalog and the doc set were synced with everything that landed after the 2026-12-08 sync: the built-in `accounting` plugin and the `lpcache-accountant` crate (2026-12-17 — +2 config, +1 registry, +8 plugin unit, +3 E2E), the caller-identity module (2026-12-18 — +2 config, +7 unit, +1 E2E) and the filesystem-safe-filename hardening: every derived cache filename (KV basename, meta basename, result-cache entry name) now passes the model prefix through `sanitize_model_prefix` (hashing +1 unit), the mock backend enforces llama-server's `fs_validate_filename` rules on `action=save|restore` filenames (mock_backend +1 unit), `POST /_control/meta/pin|unpin` rejects any key that is not exactly 64 lowercase hex before it touches disk, the `payload_log` filename's key fragment is filtered to `[A-Za-z0-9._-]` (+1 unit), and the whole contract is pinned end to end by `path_style_backend_model_id_yields_valid_kv_filenames` (E2E). All module-page source anchors were re-verified against the tree (the 2026-12-08 anchors had drifted by up to ~350 lines in `tests/api.rs` / `src/config.rs` / `src/hashing.rs`).
 **Suite health (2026-12-08).** 413/413 passing + 2 ignored, clippy clean, ~3 s wall
 clock. Timing-sensitive tests use explicit delays with bounded 5 s waits.
 On 2026-12-08 the catalog and the doc set were synced with the
@@ -143,7 +152,8 @@ On 2026-11-24 backend routing by model id landed. A per-backend `model_id`
 in `BACKENDS` (all-or-nothing) makes the request's lowercased model part of
 the cache-key hash, restricts a request to backends serving that model
 (case-insensitive), 404s an unknown model (listing the available ids), and
-names every KV/meta file `{lowercase(model_id)}_{key}`; `/v1/models`
+names every KV/meta file `{lowercase(model_id)}_{key}` (the model prefix is
+filesystem-sanitized — api-spec §9.2); `/v1/models`
 advertises the configured ids. Pre-model-prefix meta files
 (`{key}.meta.json`) are migrated to the prefixed name by the next
 save/touch. New cases: config `backends_model_id_parsed_and_routing_enabled`,

@@ -3,7 +3,7 @@
 [← Suite index](README.md)
 
 Part of the [lpcache regression test cases](README.md): every entry maps
-1:1 to a test function; the full suite (413 tests + 2 ignored) runs with
+1:1 to a test function; the full suite (466 tests + 2 ignored) runs with
 `cargo test --workspace`.
 
 ## Module overview
@@ -24,8 +24,8 @@ into `cargo test` as shown above.
 
 | # | Test case (exact filter) | Kind | Source | What it verifies | Expected result |
 |---|--------------------------|------|--------|------------------|-----------------|
-| 1 | `coalesce::tests::enter_first_is_leader_second_is_follower` | sync | [L179](../src/coalesce.rs#L179) | group entry by key | 1st caller = leader, 2nd = follower (same flight); different key → new group |
-| 2 | `coalesce::tests::forget_removes_the_group` | sync | [L193](../src/coalesce.rs#L193) | group removal | re-entering a forgotten key starts a new leader |
-| 3 | `coalesce::tests::finish_wakes_waiters_with_outcome` | async | [L203](../src/coalesce.rs#L203) | waiter wakeup on leader finish | follower receives the leader's `SharedOutcome` |
-| 4 | `coalesce::tests::sse_append_and_drain_is_ordered` | sync | [L255](../src/coalesce.rs#L255) | ordered incremental SSE drain | `"a"+"bc"` drains as `"abc"`, then `"d"`; full buffer `"abcd"` |
-| 5 | `coalesce::tests::early_finish_does_not_lose_the_wakeup` | async | [L230](../src/coalesce.rs#L230) | early `finish` vs. waiter-registration race (no sleep — `finish` may land before or after the waiter's outcome check) | both orderings deliver the leader's `SharedOutcome` to the waiter; it never hangs |
+| 1 | `coalesce::tests::enter_first_is_leader_second_is_follower` | sync | [L179](../src/coalesce.rs#179) | group entry by key | 1st caller = leader, 2nd = follower (same flight); different key → new group |
+| 2 | `coalesce::tests::forget_removes_the_group` | sync | [L193](../src/coalesce.rs#193) | group removal | re-entering a forgotten key starts a new leader |
+| 3 | `coalesce::tests::finish_wakes_waiters_with_outcome` | async | [L203](../src/coalesce.rs#203) | waiter wakeup on leader finish | follower receives the leader's `SharedOutcome` |
+| 4 | `coalesce::tests::sse_append_and_drain_is_ordered` | sync | [L255](../src/coalesce.rs#255) | ordered incremental SSE drain | `"a"+"bc"` drains as `"abc"`, then `"d"`; full buffer `"abcd"` |
+| 5 | `coalesce::tests::early_finish_does_not_lose_the_wakeup` | async | [L230](../src/coalesce.rs#230) | early `finish` vs. waiter-registration race (no sleep — `finish` may land before or after the waiter's outcome check) | both orderings deliver the leader's `SharedOutcome` to the waiter; it never hangs |

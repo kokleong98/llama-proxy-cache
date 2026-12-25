@@ -1,6 +1,6 @@
 //! Adapter API: the traits every lpcache plugin implements.
 //!
-//! Seven adapter kinds exist:
+//! Eight adapter kinds exist:
 //!
 //! - [`Prefilter`] — request prefilter, consulted **before** any slot
 //!   acquisition, KV-cache restore/save, or backend dispatch. Built-ins:
@@ -21,6 +21,12 @@
 //!   request headers to a backing store; the built-in `payload_log`
 //!   plugin writes one payload file plus a paired headers file per
 //!   request to its configured directory.
+//! - [`Accounting`] — usage accounting handed to an out-of-process
+//!   consumer without blocking the request path; the built-in `accounting`
+//!   plugin appends one compact JSONL record per finished request to a
+//!   daily spool file through a bounded non-blocking hand-off (drained by
+//!   a dedicated writer thread), consumed by the separate
+//!   `lpcache-accountant` process.
 //! - [`Dashboard`] — the real-time statistics web dashboard; the proxy
 //!   feeds it one [`RequestLogRecord`] per finished request and hands it
 //!   a live [`ProxyStatus`] snapshot on every stats poll, and serves its
@@ -340,6 +346,10 @@ pub struct RequestLogRecord {
     pub client_ip: Option<String>,
     /// `cs(User-Agent)`: the `User-Agent` request header.
     pub user_agent: Option<String>,
+    /// Caller identity tenant id (present when the proxy authenticates
+    /// callers against pre-hashed API keys — `--identity-file`; missing
+    /// otherwise).
+    pub tenant: Option<String>,
     /// `cs-bytes`: the request body size in bytes (Content-Length; `-`
     /// when the client did not announce one).
     pub request_bytes: Option<u64>,
@@ -564,6 +574,49 @@ pub trait PayloadLogger: Send + Sync {
         payload: &[u8],
         headers: &[(String, String)],
     ) -> Result<(), String>;
+}
+
+// ---------------------------------------------------------------------------
+// Accounting
+// ---------------------------------------------------------------------------
+
+/// A usage-accounting adapter: receives one [`RequestLogRecord`] per
+/// finished request and hands it to an out-of-process consumer (the
+/// built-in `accounting` plugin appends a compact JSONL record to a daily
+/// spool file through a bounded non-blocking hand-off drained by a
+/// dedicated writer thread — see the `builtin` module and the separate
+/// `lpcache-accountant` binary).
+///
+/// Unlike [`RequestLogger`] (whose write is synchronous on the completion
+/// path), accounting is best-effort by design: [`Self::record`] must not
+/// block — the built-in spool does one bounded `try_send` — so a full
+/// hand-off queue drops the record (counted and warned about), and disk
+/// failures are logged by the writer. Accounting never breaks request
+/// serving.
+///
+/// Implementations must be `Send + Sync` — they are shared across all
+/// requests behind an `Arc` (see `AppState::accounting` in the `lpcache`
+/// crate).
+pub trait Accounting: Send + Sync {
+    /// The plugin name (for diagnostics).
+    fn name(&self) -> &str;
+
+    /// Prepare the backing store (create the spool directory). Called once
+    /// at startup so a bad path fails there instead of on the first
+    /// request.
+    fn prepare(&self) -> Result<(), String>;
+
+    /// Hand one finished request to the accounting sink. Implementations
+    /// must not block (the built-in spool does one bounded `try_send`; a
+    /// full queue drops the record, counted and warned); failures are
+    /// logged by the proxy and swallowed.
+    fn record(&self, record: &RequestLogRecord) -> Result<(), String>;
+
+    /// Start any background machinery the adapter needs (the built-in spool
+    /// spawns its writer thread here). Called once at startup, after
+    /// [`Self::prepare`]; the default is a no-op for adapters that record
+    /// without background work. Calling it more than once is a no-op.
+    fn start(&self) {}
 }
 
 // ---------------------------------------------------------------------------

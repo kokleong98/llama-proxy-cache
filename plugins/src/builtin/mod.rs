@@ -15,7 +15,9 @@
 //! | `request_log`    | request logger (W3C-XLF request log file) | `path` (default `lpcache-request.log`), `max_bytes` (default 10 MiB, `0` = no rotation), `keep` (default `5`, `0` = keep all), `fields` (optional subset) |
 //! | `payload_log`    | request-payload logger (one payload file + paired `.headers` file per chat request) | `dir` (required; relative paths resolve against the CWD, created at startup) |
 //! | `dashboard`      | real-time statistics web dashboard       | `path` (default `/dashboard`), `refresh_ms` (default `2000`), `window_secs` (default `300`), `bucket_secs` (default `5`), `max_recent` (default `100`, `0` = off) |
+//! | `accounting`     | usage accounting spool (JSONL, bounded non-blocking hand-off to a writer thread) | `dir` (default `accounting`), `queue_size` (default `4096`, >= 1) |
 
+pub mod accounting;
 pub mod chain;
 pub mod dashboard;
 pub mod keyword;
@@ -51,4 +53,5 @@ pub fn register(registry: &Registry) {
         Arc::new(payload_log::PayloadLogPluginFactory),
     );
     registry.register("dashboard", Arc::new(dashboard::DashboardPluginFactory));
+    registry.register("accounting", Arc::new(accounting::AccountingPluginFactory));
 }

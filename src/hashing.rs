@@ -111,14 +111,46 @@ pub fn prefix_key_sha256(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
+/// Filesystem-safe form of a model id for cache filenames: every
+/// character outside `[a-z0-9._-]` becomes `_`, and runs of dots collapse
+/// to one (llama-server's `fs_validate_filename` rejects `/`, `\`,
+/// `: * ? " < > |`, control characters and any `..` in a filename).
+/// Idempotent, and the identity on already-safe ids — existing cache
+/// filenames are unaffected. A backend that reports its model id as a
+/// full path (the default llama-server launch, without `--alias`) would
+/// otherwise produce KV filenames the backend rejects with
+/// `400 Invalid filename`.
+pub fn sanitize_model_prefix(model_id: &str) -> String {
+    let mut out = String::with_capacity(model_id.len());
+    let mut prev_dot = false;
+    for c in model_id.chars() {
+        let c = c.to_ascii_lowercase();
+        if c == '.' {
+            if !prev_dot {
+                out.push('.');
+            }
+            prev_dot = true;
+        } else if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            prev_dot = false;
+            out.push(c);
+        } else {
+            prev_dot = false;
+            out.push('_');
+        }
+    }
+    out
+}
+
 /// The KV cache filename (the `filename` sent to llama-server's
-/// `action=save`/`action=restore` API): `{lowercase(model_id)}_{key}`.
-/// The model prefix keeps the caches of different models apart in the
+/// `action=save`/`action=restore` API): `{lowercase(model_id)}_{key}`,
+/// with the model prefix passed through [`sanitize_model_prefix`] so a
+/// path-style backend model id can never produce a filename llama-server
+/// rejects. The model prefix keeps the caches of different models apart in the
 /// backend's `--slot-save-path` directory; the lowercasing matches the
 /// model id the proxy uses in the cache key hash, so a key is always
 /// addressed by the same filename it was saved under.
 pub fn kv_basename(model_id: &str, key: &str) -> String {
-    format!("{}_{key}", model_id.to_lowercase())
+    format!("{}_{key}", sanitize_model_prefix(model_id))
 }
 
 /// The meta filename for `key` of `model_id`:
@@ -1216,5 +1248,28 @@ mod tests {
         );
         assert_eq!(kv_basename("m1", "k"), "m1_k");
         assert_eq!(kv_basename("M1", "k"), "m1_k");
+    }
+
+    #[test]
+    fn kv_basename_sanitizes_path_style_model_ids() {
+        // A default llama-server (no --alias) reports the full GGUF path
+        // as its model id; the KV filename must stay a single valid
+        // filename (llama-server's fs_validate_filename rejects '/' and
+        // any '..').
+        assert_eq!(
+            kv_basename("/data/models/Llama-3.2-1B-Instruct-Q8_0.gguf", "abc123"),
+            "_data_models_llama-3.2-1b-instruct-q8_0.gguf_abc123"
+        );
+        // Unsafe characters collapse to '_', dot runs to a single '.',
+        // and sanitizing is idempotent (safe ids are unchanged).
+        assert_eq!(sanitize_model_prefix("a:b*c?d\"e<f>g|h"), "a_b_c_d_e_f_g_h");
+        assert_eq!(sanitize_model_prefix("x\\y"), "x_y");
+        assert_eq!(sanitize_model_prefix("a..b"), "a.b");
+        assert_eq!(sanitize_model_prefix("llama-3.2-1b"), "llama-3.2-1b");
+        assert_eq!(
+            sanitize_model_prefix(&sanitize_model_prefix("/data/models/X.GGUF")),
+            sanitize_model_prefix("/data/models/X.GGUF")
+        );
+        assert!(!kv_basename("/data/models/X.GGUF", "k").contains('/'));
     }
 }

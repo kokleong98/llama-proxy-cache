@@ -185,7 +185,7 @@ Once enabled:
   "covered" by another model's backend);
 - `GET /v1/models` advertises the configured ids instead of `MODEL_ID`;
 - the cache key includes the requested model, and KV files are stored as
-  `{lowercase(model_id)}_{key}` — two models sharing a
+  `{lowercase(model_id)}_{key}` (the model prefix is filesystem-sanitized) — two models sharing a
   `--slot-save-path` dir can no longer collide;
 - the proxy logs `model_routing_enabled models=[…]` at startup.
 
@@ -293,7 +293,7 @@ Notes:
 | `LCP_TH`              | `0.1`                      | min. shared-block ratio (0..1) to restore a cache   |
 | `SKIP_SAVE_ON_SELF_RESTORE` | `true`             | skip the post-request KV save when the request successfully restored its own key (a cold restore's 200 proved the KV file's presence; a warm "already running" no-op restore skips while the key's meta file is still on disk, and re-saves to heal it when the meta is gone); a ratio-1.0 *prefix* match (multi-turn extension) is not a self-restore and still saves |
 | `SKIP_SAVE_SIMILARITY_TH` | `0.85`             | when `> 0`, skip the post-request KV save + meta write of a big request that successfully restored from a candidate key when the candidate's shared block prefix covers at least this fraction (0..1) of the request's own blocks — a near-duplicate extension's KV adds little beyond the candidate's (limiting KV save API calls); `0` = disabled (always save) |
-| `META_DIR`            | `./kv_meta` (relative to CWD) | where `{lowercase(model_id)}_{key}.meta.json` files live (legacy bare `{key}.meta.json` files are still read and migrated on next save) — use an absolute path |
+| `META_DIR`            | `./kv_meta` (relative to CWD) | where `{lowercase(model_id)}_{key}.meta.json` files live (the model prefix is filesystem-sanitized; legacy bare `{key}.meta.json` files are still read and migrated on next save) — use an absolute path |
 | `META_MAX`            | `10`                        | max meta files kept; oldest are pruned (with their KV files) after each save — 0 disables pruning |
 | `STARTUP_CLEANUP_KV`  | `false`                     | the startup scan of `META_DIR` also removes the orphan KV files of removed corrupt metas (the corrupt `.meta.json` files themselves are always removed) |
 | `SLOT_SAVE_PATH`      | —                            | the backend's `--slot-save-path` dir (single-backend fallback); where pruned KV files are removed from |
@@ -311,7 +311,7 @@ Notes:
 | `PLUGINS`             | —                          | JSON **array** of plugin specs `[{"name": "...", "params": {...}}]`; built-in names: `keyword`, `qwen_guard`, `result_cache`, `chain` (prefilters, chained in list order; empty array = no prefilter), `request_log` (the request logger — a spec here takes precedence over the `REQUEST_LOG*` variables), `payload_log` (raw request/response payload logger — a spec here takes precedence over `REQUEST_PAYLOAD_DIR`) and `dashboard` (the real-time statistics web page, at most one). When unset, the legacy `PREFILTER_*` variables below are translated into the equivalent specs |
 | `PREFILTER_BLOCKLIST` | —                          | **legacy** (synthesized into a `keyword` plugin when `PLUGINS` is unset): comma-separated keywords; matching requests are rejected with `400` **before** any slot/backend work; unset/blank = disabled |
 | `PREFILTER_CASE_INSENSITIVE` | `true`              | **legacy**: keyword matching is case-insensitive (set `false` for exact-case) |
-| `PREFILTER_RESULT_CACHE_DIR` | —                   | **legacy** (synthesized into a `result_cache` plugin when `PLUGINS` is unset): the **cache-result path**; when set, fresh same-key non-streaming requests are answered from a cached backend result (`{dir}/{lowercase(model_id)}_{key}.json`) before any slot/backend work — streaming requests always bypass the cache; unset/blank = disabled |
+| `PREFILTER_RESULT_CACHE_DIR` | —                   | **legacy** (synthesized into a `result_cache` plugin when `PLUGINS` is unset): the **cache-result path**; when set, fresh same-key non-streaming requests are answered from a cached backend result (`{dir}/{lowercase(model_id)}_{key}.json` — the model prefix is filesystem-sanitized) before any slot/backend work — streaming requests always bypass the cache; unset/blank = disabled |
 | `PREFILTER_RESULT_CACHE_TTL` | `300`               | per-entry result-cache expiry in seconds (`0` = entries never expire) |
 | `SAVE_RETRIES`          | `3`                        | retries after a failed KV cache save (backend 500 or other error); `0` = no retry |
 | `SAVE_RETRY_DELAY_MS`   | `1000` (ms)                | delay between KV cache save retry attempts |
@@ -409,7 +409,7 @@ single entry via its `filters` param):
   closed. Logs `prefilter_reject filter=qwen_guard`.
 - **Result cache** (`result_cache`) — answers a fresh (non-expired)
   same-key request with a previously cached backend result (the original
-  JSON body and status code), read from `{dir}/{lowercase(model_id)}_{key}.json`. Fresh
+  JSON body and status code), read from `{dir}/{lowercase(model_id)}_{key}.json` (the model prefix is filesystem-sanitized). Fresh
   non-streaming results are stored there after the backend call;
   **streaming requests are never served from the cache by default** and
   always fall through to the backend — set the plugin's `cache_streaming`
@@ -649,7 +649,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 For streaming, the operator endpoints (drain/resume, pin/unpin) and the
 dashboard in every language, see
-[API Specification §10](api-spec.md#10-client-examples).
+[API Specification §11](api-spec.md#11-client-examples).
 
 IDE example (OpenAI-compatible provider in Cline/Roo/Continue/etc.):
 

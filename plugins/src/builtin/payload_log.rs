@@ -102,7 +102,22 @@ impl PayloadLog {
         inner.seq += 1;
         let seq = inner.seq;
         let key16 = match key {
-            Some(k) if !k.trim().is_empty() => k.chars().take(16).collect::<String>(),
+            Some(k) if !k.trim().is_empty() => k
+                .chars()
+                .take(16)
+                // Filesystem-safe fragment: in practice the key is a hex
+                // sha256, but the trait takes any string — map everything
+                // outside [A-Za-z0-9._-] to `_` so a caller-supplied key can
+                // never carry a separator or escape the directory (the same
+                // class as the proxy's KV basename sanitization).
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>(),
             _ => "nokey".to_string(),
         };
         (format!("{seq:06}-{ts}-{key16}"), seq)
@@ -331,6 +346,41 @@ mod tests {
             headers.as_str(),
             &format!("{}.headers", &json[..json.len() - ".json".len()]),
             "{files:?}"
+        );
+    }
+
+    #[test]
+    fn log_payload_key_fragment_is_filesystem_safe() {
+        // The trait takes any string as the key: a hostile one must never
+        // carry a separator or escape the directory — the fragment is
+        // filtered to [A-Za-z0-9._-] (the same class as the proxy's KV
+        // basename sanitization).
+        let td = tempfile::tempdir().expect("tempdir");
+        let log = PayloadLog::new(td.path().to_path_buf()).expect("log");
+        log.prepare().expect("prepare");
+        log.log_payload(Some("../../etc/passwd"), b"{}", &[])
+            .expect("log");
+        log.log_payload(Some("a/b\\c:d*e?f"), b"{}", &[])
+            .expect("log");
+        log.log_payload(Some("abc/def"), b"{}", &[]).expect("log");
+        let files = names_in(td.path());
+        assert_eq!(files.len(), 6, "three payload + headers pairs: {files:?}");
+        for n in &files {
+            assert!(
+                !['/', '\\', ':', '*', '?', '"', '<', '>', '|']
+                    .iter()
+                    .any(|bad| n.contains(*bad)),
+                "unsafe name: {n}"
+            );
+        }
+        // Separators became `_`; the safe characters survived verbatim.
+        assert!(
+            files.iter().any(|n| n.ends_with("-abc_def.json")),
+            "{files:?}"
+        );
+        assert!(
+            files.iter().any(|n| n.ends_with("passwd.json")),
+            "the traversal key's fragment keeps its safe tail: {files:?}"
         );
     }
 

@@ -30,6 +30,7 @@ pub mod app;
 pub mod coalesce;
 pub mod config;
 pub mod hashing;
+pub mod identity;
 pub mod kv_cleanup;
 pub mod kv_file_lock;
 pub mod meta_store;

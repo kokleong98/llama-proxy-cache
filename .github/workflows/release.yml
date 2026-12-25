@@ -52,13 +52,13 @@ jobs:
         if: matrix.os != 'windows-latest'
         run: |
           cd target/${{ matrix.target }}/release
-          tar -czf ../../../${{ matrix.artifact_name }}.tar.gz lpcache lpcache-config
+          tar -czf ../../../${{ matrix.artifact_name }}.tar.gz lpcache lpcache-config lpcache-accountant
           cd -
 
       - name: Package Artifacts (Windows)
         if: matrix.os == 'windows-latest'
         run: |
-          powershell Compress-Archive -Path "target\${{ matrix.target }}\release\lpcache.exe", "target\${{ matrix.target }}\release\lpcache-config.exe" -DestinationPath ${{ matrix.artifact_name }}.zip
+          powershell Compress-Archive -Path "target\${{ matrix.target }}\release\lpcache.exe", "target\${{ matrix.target }}\release\lpcache-config.exe", "target\${{ matrix.target }}\release\lpcache-accountant.exe" -DestinationPath ${{ matrix.artifact_name }}.zip
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4

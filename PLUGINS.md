@@ -8,7 +8,7 @@ Comprehensive guide to the `lpcache` **adapter-plugin system** — what each bui
 
 1. [What a plugin is](#1-what-a-plugin-is)
 2. [Loading plugins](#2-loading-plugins)
-3. [Built-in plugins](#3-built-in-plugins) — `keyword`, `result_cache`, `qwen_guard`, `chain`, `llama`, `request_log`, `payload_log`, `dashboard`
+3. [Built-in plugins](#3-built-in-plugins) — `keyword`, `result_cache`, `qwen_guard`, `chain`, `llama`, `request_log`, `payload_log`, `dashboard`, `accounting`
 4. [Writing a custom plugin](#4-writing-a-custom-plugin)
 5. [Configuration recipes](#5-configuration-recipes)
 6. [Live validation (Llama-3.2-1B)](#6-live-validation-llama-32-1b)
@@ -17,7 +17,7 @@ Comprehensive guide to the `lpcache` **adapter-plugin system** — what each bui
 
 ## 1. What a plugin is
 
-The proxy core — KV-cache-aware routing, slot management, concurrent-request coalescing, and backend failover (the `lpcache` crate) — is **backend- and policy-agnostic**. All "adapter" behavior lives in a separate crate, **`lpcache-plugins`**, behind seven small, object-safe traits. The `lpcache` binary hard-codes **none** of these adapters: it **instantiates them from JSON configuration at startup** through a name-based registry. Which plugins run is decided entirely by configuration, not by compile-time wiring — so a custom plugin crate can register a new name and become loadable from configuration like any built-in.
+The proxy core — KV-cache-aware routing, slot management, concurrent-request coalescing, and backend failover (the `lpcache` crate) — is **backend- and policy-agnostic**. All "adapter" behavior lives in a separate crate, **`lpcache-plugins`**, behind eight small, object-safe traits. The `lpcache` binary hard-codes **none** of these adapters: it **instantiates them from JSON configuration at startup** through a name-based registry. Which plugins run is decided entirely by configuration, not by compile-time wiring — so a custom plugin crate can register a new name and become loadable from configuration like any built-in.
 
 The seven adapter kinds (all used behind `Arc<dyn …>` in the proxy's `AppState`):
 
@@ -88,6 +88,7 @@ startup error.
   - **`PLUGINS` unset** → prefilter specs are **synthesized** from the legacy settings: a non-empty `PREFILTER_BLOCKLIST` → a `keyword` spec (placed first, so a blocked request is rejected with `400` before a cache hit could serve it), and `PREFILTER_RESULT_CACHE_DIR` set → a `result_cache` spec.
 - **Request logging:** a `request_log` **spec in `PLUGINS` takes precedence** — its params are used as-is, the `REQUEST_LOG*` settings are ignored, and the spec enables logging on its own (even with `REQUEST_LOG` unset). When `PLUGINS` has **no** `request_log` spec (whether `PLUGINS` is set without one or unset at all) and `REQUEST_LOG=true`, a `request_log` spec is synthesized from the `REQUEST_LOG_*` values and appended to the list — so `REQUEST_LOG=true` keeps enabling logging alongside `PLUGINS` unless `PLUGINS` carries its own `request_log` spec.
 - **Payload logging:** a `payload_log` **spec in `PLUGINS` takes precedence** the same way — its params are used as-is and `REQUEST_PAYLOAD_DIR` is ignored. When `PLUGINS` has **no** `payload_log` spec and `REQUEST_PAYLOAD_DIR` is set, a `payload_log` spec is synthesized from it and appended to the list.
+- **Usage accounting:** an `accounting` **spec in `PLUGINS` takes precedence** over `ACCOUNTING_DIR` the same way — its params are used as-is and `ACCOUNTING_DIR` is ignored. When `PLUGINS` has **no** `accounting` spec and `ACCOUNTING_DIR` is set, an `accounting` spec is synthesized from it and appended to the list.
 
 An empty array `[]` is valid and disables the prefilter.
 
@@ -96,8 +97,8 @@ An empty array `[]` is valid and disables the prefilter.
 The `lpcache-plugins` crate provides:
 
 - **`Registry`** — a `name → PluginFactory` map. `Registry::with_builtins()` registers the built-ins; `global()` / `ensure_builtin()` register them into the process-wide registry the `lpcache` binary uses.
-- **`PluginFactory`** — a trait with one method per adapter kind (`create_prefilter`, `create_backend`, `create_request_logger`, `create_payload_logger`, `create_dashboard`); a factory implements only the kind(s) it provides and returns `Ok(None)` for the rest.
-- **Loaders:** `load_prefilters(registry, specs)`, `load_request_loggers(registry, specs)`, `load_payload_loggers(registry, specs)`, `load_dashboard(registry, specs)`.
+- **`PluginFactory`** — a trait with one method per adapter kind (`create_prefilter`, `create_backend`, `create_request_logger`, `create_payload_logger`, `create_dashboard`, `create_accounting`); a factory implements only the kind(s) it provides and returns `Ok(None)` for the rest.
+- **Loaders:** `load_prefilters(registry, specs)`, `load_request_loggers(registry, specs)`, `load_payload_loggers(registry, specs)`, `load_dashboard(registry, specs)`, `load_accounting(registry, specs)`.
 
 Loading rules (a bad spec is a **startup error** that names the offending entry):
 
@@ -107,6 +108,7 @@ Loading rules (a bad spec is a **startup error** that names the offending entry)
 | request logger | 0..1 | First spec providing a logger; a second is an error. Other kinds skipped. |
 | payload logger | 0..1 | First spec providing a payload logger; a second is an error. Other kinds skipped. |
 | dashboard | 0..1 | At most one; a second is an error. Other kinds skipped. |
+| accounting | 0..1 | First spec providing an accounting adapter; a second is an error. Other kinds skipped. |
 | `llama` backend | 1 per backend | **Not selected via `PLUGINS`.** One is created per `BACKENDS`/`LLAMA_URL` entry from the backend URL + `LLAMA_API_KEY` + `REQUEST_TIMEOUT`; it exists in the registry for embedded use. |
 
 ### 2.4 The prefilter contract
@@ -223,7 +225,7 @@ Live result ([§6](#6-live-validation-llama-32-1b)): a request containing `secre
 
 ### 3.2 `result_cache` — file-based result cache + cached-result prefilter
 
-**What it does.** Stores completed non-streaming backend results on disk (one `{lowercase(model_id)}_{key}.json` per request KV cache key — the KV cache file naming convention, each `{status, body, stored_at}`) and serves fresh (non-expired) same-key requests from that cache before any slot/backend work. Legacy bare `{key}.json` entries written before the model prefix existed are still read and migrated to the new name on first access.
+**What it does.** Stores completed non-streaming backend results on disk (one `{lowercase(model_id)}_{key}.json` per request KV cache key — the KV cache file naming convention, the model prefix filesystem-sanitized (every character outside `[a-z0-9._-]` becomes `_`, dot runs collapse to one) so a backend reporting a full model path still yields a valid entry name, each `{status, body, stored_at}`) and serves fresh (non-expired) same-key requests from that cache before any slot/backend work. Legacy bare `{key}.json` entries written before the model prefix existed are still read and migrated to the new name on first access.
 
 **Behavior.**
 - The plugin is **both** a prefilter and a `ResultStore`. The proxy takes the store from `Prefilter::result_store` and stores fresh **non-streaming 200 JSON** results under the request key after the backend call.
@@ -239,7 +241,7 @@ Live result ([§6](#6-live-validation-llama-32-1b)): a request containing `secre
 
 | Param | Default | Meaning |
 |---|---|---|
-| `dir` (required) | — | Cache-result dir (holds the `{lowercase(model_id)}_{key}.json` entries); created on first write |
+| `dir` (required) | — | Cache-result dir (holds the `{lowercase(model_id)}_{key}.json` entries — sanitized model prefix); created on first write |
 | `ttl_secs` | `300` | Per-entry expiry in seconds; `0` = never expire |
 | `cleanup` | — | `"remove_after_serve"` for one-shot cleanup; omitted/`null` = no cleanup |
 | `cache_streaming` | `false` | Also cache streaming results (aggregated) and serve cached entries to streaming clients |
@@ -444,6 +446,79 @@ Live result ([§6.7](#67-dashboard)): `GET /dashboard` returns an ~114 KB self-c
 
 ---
 
+### 3.9 `accounting` — usage accounting spool
+
+**What it does.** Appends one compact JSONL record per **finished** request
+(successes, errors and client disconnects — the same records the request
+logger receives) to the day's spool file `{dir}/accounting-YYYY-MM-DD.jsonl`
+(the day comes from the record's UTC completion timestamp; records without
+one land in `accounting-unknown.jsonl`), for usage accounting consumed
+**out of process** by the separate `lpcache-accountant` binary.
+
+**Behavior.**
+
+- **Record shape** — one JSON line per finished request carrying the
+  per-request fields the dashboard's recent-requests view shows, plus the
+  HTTP identity fields, the word count, the full cache key and the record
+  version: `v` (format version, 1), `ts` (UTC, millisecond precision),
+  `method`, `uri`, `client_ip` (absent when the request carries no peer
+  address), `status`, `model`, `stream`, `key`/`key_full` (the request's
+  cache keys), `n_words`, `is_big`, `backend`, `slot`, the KV restore
+  diagnostics (`restored`, `restore_call`, `restore_ms`, `save_ms`,
+  `restore_candidate`, `lcp_ratio`, `save_sim`), `cache_hit`,
+  `coalesced`, `reason`, the PD-disaggregation fields (`prefill_slot`,
+  `pd_mode`, `kv_transfer_ms`), `request_bytes`, `response_bytes`,
+  `duration_ms`, `ttft_ms` (streaming only), `gen_tps`, `prompt_tokens`,
+  `completion_tokens`, `cached_tokens` (the backend's reported `usage` —
+  absent when the backend reported none), and the proxy process's
+  per-request resource samples (`cpu_ms`, `disk_read_bytes`,
+  `disk_write_bytes`, `ram_bytes`, `peak_ram_bytes`). Missing values are
+  omitted from the line.
+- **Non-blocking hand-off:** records go through a bounded queue
+  (`queue_size`, default 4096) drained by a dedicated **writer thread** —
+  request completion never waits on accounting disk I/O. A full queue drops
+  the record (counted and warned, never blocking the proxy), so accounting
+  is best-effort by design and never breaks request serving.
+- **Batched writes:** the writer flushes up to 300 records per round (the
+  remainder of a large burst is picked up by the next round); the day file
+  is opened per day and appended to — daily partitioning lets old spool
+  files be pruned per file.
+- **The spool is never aggregated by the proxy:** the separate
+  `lpcache-accountant` binary consumes it (`ingest` one-shot / `tail`
+  daemon / `report` rendering in json/csv/markdown, `--since` day
+  filtering) — see [the accountant's docs](../accountant/src/lib.rs) for
+  the consumption contract (per-file offsets in a state file; a rotated or
+  truncated spool file is re-read from 0).
+- **Its own routes:** none (the plugin has no routes; operator traffic on
+  `/_control/...` is excluded from the spool like the request log's).
+- **Nothing is aggregated in-process:** the proxy only appends; all
+  aggregates live in the accountant. **At most one** accounting plugin may
+  be configured.
+
+**Params.**
+
+| Param | Default | Meaning |
+|---|---|---|
+| `dir` | `accounting` | The spool directory (created at startup; relative paths resolve against the **current working directory**). Blank = startup error |
+| `queue_size` | `4096` | Bounded hand-off queue capacity (>= 1; `0` = startup error — the `ACCOUNTING_QUEUE_SIZE` env/CLI value falls back to the default with a warning) |
+
+**Example.**
+
+```json
+{ "name": "accounting", "params": { "dir": "./spool", "queue_size": 8192 } }
+```
+
+or the legacy variable: `ACCOUNTING_DIR=./spool` (an `accounting` spec in
+`PLUGINS` takes precedence). Consume it out of process:
+
+```bash
+lpcache-accountant ingest  --spool ./spool          # cron-friendly one-shot
+lpcache-accountant tail    --spool ./spool         # daemon, 5s interval
+lpcache-accountant report  --spool ./spool --format markdown
+```
+
+---
+
 ## 4. Writing a custom plugin
 
 A custom plugin is a separate crate that depends on `lpcache-plugins`, implements the relevant adapter trait(s) and a `PluginFactory`, and registers itself under a name. In the `lpcache` binary, register it into the **global** registry before the proxy loads plugins; for embedded use, register it into a private `Registry`.
@@ -480,7 +555,7 @@ impl PluginFactory for TooLongFactory {
         Ok(Some(Arc::new(TooLongPrefilter { max_words })))
     }
     // create_backend / create_request_logger / create_payload_logger /
-    // create_dashboard: keep the defaults (Ok(None))
+    // create_dashboard / create_accounting: keep the defaults (Ok(None))
 }
 
 fn main() {
@@ -533,13 +608,18 @@ Each of the following is a complete `PLUGINS` value (set it as `PLUGINS='…'` o
   [ { "name": "payload_log", "params": { "dir": "./payloads" } } ]
   ```
   (or just set `REQUEST_PAYLOAD_DIR=./payloads` — one payload file plus a paired `.headers` file per chat request, written as they arrive; see [§3.7](#37-payload_log-raw-request-payload-logger))
+- **Usage accounting (per-model / per-day reports):**
+  ```json
+  [ { "name": "accounting", "params": { "dir": "./spool" } } ]
+  ```
+  (or just set `ACCOUNTING_DIR=./spool` — one compact JSONL record per finished request in the daily spool file, consumed out-of-process by `lpcache-accountant`; see [§3.9](#39-accounting--usage-accounting-spool))
 - **Order matters.** Because prefilters run in list order and the first non-`Accept` wins, put cheap deterministic checks (`keyword`) before expensive or fallible ones (`qwen_guard`, `result_cache`).
 
 ---
 
 ## 6. Live validation (Llama-3.2-1B)
 
-This section records a real end-to-end run. The backend was a local **Llama-3.2-1B-Instruct** (Q4_K_M) served by `llama-server`; the proxy was `lpcache 0.8.0`. All commands and outputs below are from that run.
+This section records a real end-to-end run. The backend was a local **Llama-3.2-1B-Instruct** (Q4_K_M) served by `llama-server`; the proxy was `lpcache 0.8.0`. All commands and outputs below are from that run. For a later, larger **CPU-only** run on `lpcache 0.15.0` — a 500-request load test with the full observability stack and caller identity — see [§6.8](#68-scale-run-on-cpu-lpcache-0150).
 
 ### 6.1 Setup
 
@@ -696,6 +776,53 @@ The `counters` object reflects the run's traffic (after the tests above):
 
 `client_errors` counts the `400` keyword rejections; `cache_hits` counts the `result_cache` serves. The `resources` object is the proxy's **own** process usage: `cpu_ms` and the disk bytes read/written are per-request deltas summed (the backend's KV I/O is not included), while `ram_max_bytes` / `peak_ram_bytes` are point-in-time gauges (the largest resident size and the peak resident size seen across the counted requests). The `proxy` key carries the live `ProxyStatus` (backends, slots, circuit breakers, meta files, in-flight). `kv_cache` carries the per-key restore/save counters behind the KV Cache tab, and a `?since=<unix secs>` query adds a `range` key with the counters scoped to that time range (absent = all time). The dashboard's own page/stats requests are excluded, so polling never inflates these numbers.
 
+### 6.8 Scale run on CPU (lpcache 0.15.0)
+
+A later, larger run of the same stack — this time **CPU-only** (every GPU
+on the box was occupied) under a 500-request load test, with the full
+plugin set including caller identity, payload logging and accounting. The
+run is reproducible with the committed harness
+([`tests/live/`](tests/live/README.md)); the numbers below are from
+2026-12-21.
+
+**Setup.** Backend: Llama-3.2-1B-Instruct **Q8_0** on `llama-server` :8099
+with `-ngl 0 -np 4 -c 8192 --api-key 777 --slot-save-path <dir> --no-ui`,
+the model given as a **full path** — the backend then reports a path-style
+model id, exactly the case the KV-filename sanitization
+(`hashing::sanitize_model_prefix`) has to cope with. Proxy: `lpcache
+0.15.0` on :8085 with `keyword`, `result_cache`, `request_log`,
+`payload_log`, `dashboard`, `accounting` and **caller identity** (two
+tenants), `COALESCE_REQUESTS=true`, on a 64-thread EPYC 7452.
+
+**Load test — 500 requests @ concurrency 4** (short unique prompts, so
+every request is a cache miss and full backend work; 250 per tenant):
+
+| metric | value |
+|---|---|
+| result | **500/500 HTTP 200, 0 errors** in 35.4 s (**14.12 req/s**) |
+| latency | min 0.222 / avg 0.283 / p50 0.257 / p95 0.370 / p99 0.743 / max 0.825 s |
+| correctness | 500 unique completion ids; tenant split exactly 250/250 |
+
+**Targeted regression — all PASS:** identity 401 (missing) / 401 (invalid)
+/ 200 (valid); keyword 400 case-insensitive + clean 200; result_cache
+miss 0.396 s → hit 0.0019 s with the same completion id; big request
+(602 words) → KV **and** meta files written with sanitized filenames;
+pin 200 / unpin 200; traversal and short pin keys 400.
+
+**Coalescing (live):** a slow leader (backend 0, slot 3, 5.433 s) and its
+follower — backend `-`, slot `-` (no backend call, no slot acquired),
+4.751 s — both returning the same completion id.
+
+**Invariants at scale:** llama-server logged **0** `Invalid filename`
+errors; all 505 result-cache entries, 1024 payload files (payload + paired
+headers) and the KV/meta filenames were filesystem-sanitized; 515
+accounting records and 515 XLF rows carried tenant attribution.
+
+**Final dashboard counters:** total 515 · ok 511 · **server_errors 0** ·
+cache_hits 4 · coalesced_followers 1 · big_requests 4 · restored 1 · avg
+prefill 260.7 tok/s · avg gen 17.5 tok/s. The 4 `client_errors` are the
+intentional negative tests (keyword/pin rejections).
+
 ---
 
-*Validated against `lpcache 0.8.0` + Llama-3.2-1B-Instruct (Q4_K_M) on `llama-server`, 2026-11-09; page size re-verified against `lpcache 0.11.0`, 2026-11-19, and `lpcache 0.12.0`, 2026-11-25.*
+*Validated against `lpcache 0.8.0` + Llama-3.2-1B-Instruct (Q4_K_M) on `llama-server`, 2026-11-09; page size re-verified against `lpcache 0.11.0`, 2026-11-19, and `lpcache 0.12.0`, 2026-11-25; the §6.8 scale run against `lpcache 0.15.0` + Llama-3.2-1B-Instruct (Q8_0), CPU-only, 2026-12-21.*

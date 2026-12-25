@@ -77,13 +77,42 @@ fn now_secs() -> f64 {
 /// Monotonic suffix for per-put temp files (unique within this process).
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Filesystem-safe form of a model id for cache entry filenames —
+/// mirrors `lpcache::hashing::sanitize_model_prefix` (this crate cannot
+/// depend on the proxy crate): lowercase, every character outside
+/// `[a-z0-9._-]` becomes `_`, and runs of dots collapse to one (the same
+/// rules llama-server's `fs_validate_filename` enforces on KV filenames).
+/// A backend reporting its model id as a full path (the default
+/// llama-server launch, without `--alias`) would otherwise make the entry
+/// path escape the cache directory and silently never cache.
+fn sanitize_model_prefix(model_id: &str) -> String {
+    let mut out = String::with_capacity(model_id.len());
+    let mut prev_dot = false;
+    for c in model_id.chars() {
+        let c = c.to_ascii_lowercase();
+        if c == '.' {
+            if !prev_dot {
+                out.push('.');
+            }
+            prev_dot = true;
+        } else if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            prev_dot = false;
+            out.push(c);
+        } else {
+            prev_dot = false;
+            out.push('_');
+        }
+    }
+    out
+}
+
 /// The result-cache entry filename for `model_id` + `key`: the KV cache
-/// file naming convention (`{lowercase(model_id)}_{key}` — the same scheme
-/// `lpcache::hashing::kv_basename` uses for the backend's KV files) plus a
-/// `.json` extension, so both caches are addressed by the same visible
-/// model prefix.
+/// file naming convention (`{lowercase(model_id)}_{key}`, sanitized model
+/// prefix — the same scheme `lpcache::hashing::kv_basename` uses for the
+/// backend's KV files) plus a `.json` extension, so both caches are
+/// addressed by the same visible model prefix.
 pub fn entry_name(model_id: &str, key: &str) -> String {
-    format!("{}_{key}.json", model_id.to_lowercase())
+    format!("{}_{key}.json", sanitize_model_prefix(model_id))
 }
 
 /// File-based cache of non-streaming backend results, keyed by the
@@ -580,6 +609,12 @@ mod tests {
         assert_eq!(entry_name("ABC", "k"), entry_name("abc", "k"));
         // Different models, same key -> distinct files.
         assert_ne!(entry_name("model-a", "k"), entry_name("model-b", "k"));
+        // A path-style backend model id (the default llama-server launch)
+        // is sanitized so the entry stays inside the cache directory.
+        assert_eq!(
+            entry_name("/data/models/Llama-3.2-1B.gguf", "ab12"),
+            "_data_models_llama-3.2-1b.gguf_ab12.json"
+        );
     }
 
     #[test]

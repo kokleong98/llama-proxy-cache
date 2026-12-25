@@ -42,7 +42,7 @@ llama-proxy-cache/
 │       ├── api.rs          # the seven adapter traits + shared types
 │       ├── registry.rs     # PluginSpec, PluginFactory, Registry, loaders
 │       └── builtin/        # keyword, chain, result_cache, qwen_guard, llama,
-│                           # request_log, payload_log, dashboard
+│                           # request_log, payload_log, accounting, dashboard
 ├── configurator/           # the lpcache-config crate (CLI + web config builder)
 ├── tests/                  # integration tests (api.rs, client.rs) against MockLlama
 ├── examples/               # mock_llama.rs (local mock server), load_test.rs
@@ -138,6 +138,15 @@ needs no real `llama-server`, model files, or network access. A handful of
 client-disconnect tests serve the router on a **real** local TCP port (a
 connection drop is only observable over a real socket).
 
+For live end-to-end runs against a **real** `llama-server` + model
+(CPU-only by default), use the committed harness in
+[`tests/live/`](../tests/live/README.md): `start-server.sh` /
+`start-proxy.sh` bring the stack up, `regression.sh`, `coalesce.py` and
+`loadtest.py` verify identity, the prefilters, the result cache, KV-save
+filename sanitization, pin/unpin, coalescing and throughput, and
+`stop.sh --purge` tears it down. A recorded scale run:
+[PLUGINS.md §6.8](../PLUGINS.md#68-scale-run-on-cpu-lpcache-0150).
+
 ### 2.6 Smoke-test a running proxy
 
 After §2.4 (mock backend + proxy running), verify the proxy from your language
@@ -145,7 +154,7 @@ of choice before trusting a change. Each snippet does one non-streaming
 request and prints the status; a `200` with a `choices` array means the whole
 path (parse → key → slot → backend → response) works. For **streaming** and the
 **operator** endpoints in every language, see
-[API Specification §10](api-spec.md#10-client-examples).
+[API Specification §11](api-spec.md#11-client-examples).
 
 **Bash**
 
@@ -575,6 +584,8 @@ function. Layering (simplest to most integration-heavy):
   the plugin registry, the built-in plugins.
 - **End-to-end** — `tests/api.rs` (the real axum router in front of
   `MockLlama`) and `tests/client.rs` (backend client HTTP behaviour).
+- **Live** (opt-in, not part of `cargo test`) — `tests/live/`: the harness
+  scripts (see §2.5), run against a real `llama-server` + model.
 
 Conventions to follow when adding tests:
 

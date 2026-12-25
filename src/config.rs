@@ -178,6 +178,10 @@ pub const DEFAULT_REQUEST_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// `REQUEST_LOG_KEEP` default: rotated generations retained (`0` keeps
 /// them all).
 pub const DEFAULT_REQUEST_LOG_KEEP: usize = 5;
+/// `ACCOUNTING_QUEUE_SIZE` default: the bounded hand-off queue capacity
+/// of the usage accounting spool (records beyond it are dropped and
+/// counted — accounting I/O never blocks the request path).
+pub const DEFAULT_ACCOUNTING_QUEUE_SIZE: usize = 4096;
 /// `PD_DISAGGREGATION` default: `false` — the fused single-slot pipeline
 /// (today's behaviour). When `true`, big requests may be split into a
 /// prefill task and a decode task routed to (possibly different) slots.
@@ -459,6 +463,36 @@ pub struct Config {
     /// current working directory, the directory is created at startup).
     /// `None` = payload logging disabled (the default).
     pub request_payload_dir: Option<PathBuf>,
+    /// `ACCOUNTING_DIR`: when set, every finished request is handed to a
+    /// bounded spool queue and appended as one compact JSONL record to
+    /// the daily spool file in this directory (the built-in `accounting`
+    /// plugin; relative paths resolve against the current working
+    /// directory, the directory is created at startup). The spool is
+    /// aggregated by the separate `lpcache-accountant` process —
+    /// accounting I/O never blocks the request path. `None` = accounting
+    /// disabled (the default).
+    pub accounting_dir: Option<PathBuf>,
+    /// `ACCOUNTING_QUEUE_SIZE`: the bounded hand-off queue capacity of
+    /// the accounting spool (>= 1; records beyond it are dropped and
+    /// counted).
+    pub accounting_queue_size: usize,
+    /// `LPCACHE_IDENTITY_FILE`: when set, callers authenticate against the
+    /// pre-hashed API keys in this JSON file (the `identity` registry): a
+    /// request without a valid `Authorization: Bearer <key>` is rejected
+    /// with 401 before any backend work. The per-request check is a
+    /// sha256 + hashmap probe into an in-memory snapshot (no I/O), so
+    /// identity never blocks request processing; management goes through
+    /// the `/_control/identity/...` endpoints. `None` = identity checking
+    /// disabled (the default).
+    pub identity_file: Option<PathBuf>,
+    /// `--identity-import-file` / `LPCACHE_IDENTITY_IMPORT_FILE`: a JSON
+    /// file with a *list* of identities (`{"identities": [{"id",
+    /// "key" | "key_sha256", "tags"}]}`) merged into the identity
+    /// registry at startup — raw keys are hashed on load and never stored;
+    /// the merged snapshot is persisted to [`Self::identity_file`].
+    /// Requires `identity_file` (the hash store imports merge into).
+    /// `None` = no bootstrap import (the default).
+    pub identity_import_file: Option<PathBuf>,
     /// `PD_DISAGGREGATION`: when `true`, big requests may be split into a
     /// prefill task and a decode task routed to (possibly different) slots
     /// (see `docs/pd-disaggregation.md`). Off (the default) = the fused
@@ -547,6 +581,18 @@ pub struct Cli {
     /// Maps to `REQUEST_PAYLOAD_DIR` (the payload-log directory; unset =
     /// payload logging disabled).
     pub request_payload_dir: Option<String>,
+    /// Maps to `ACCOUNTING_DIR` (the accounting spool directory; unset =
+    /// accounting disabled).
+    pub accounting_dir: Option<String>,
+    /// Maps to `ACCOUNTING_QUEUE_SIZE` (the bounded hand-off queue
+    /// capacity; >= 1).
+    pub accounting_queue_size: Option<String>,
+    /// Maps to `LPCACHE_IDENTITY_FILE` (the pre-hashed caller identity
+    /// file; unset = identity checking disabled).
+    pub identity_file: Option<String>,
+    /// Maps to `LPCACHE_IDENTITY_IMPORT_FILE` (the bootstrap identity
+    /// import list; unset = no import).
+    pub identity_import_file: Option<String>,
     /// Maps to `PD_DISAGGREGATION` (`true`/`false`, or `1`/`0`).
     pub pd_disaggregation: Option<String>,
     /// Maps to `PD_DECODE_MODE` (`fused` | `sticky` | `disagg`).
@@ -602,6 +648,10 @@ impl Config {
             request_log_keep: DEFAULT_REQUEST_LOG_KEEP,
             request_log_fields: Vec::new(),
             request_payload_dir: None,
+            accounting_dir: None,
+            accounting_queue_size: DEFAULT_ACCOUNTING_QUEUE_SIZE,
+            identity_file: None,
+            identity_import_file: None,
             pd_disaggregation: DEFAULT_PD_DISAGGREGATION,
             pd_decode_mode: PdDecodeMode::default(),
             pd_prefill_max_tokens: DEFAULT_PD_PREFILL_MAX_TOKENS,
@@ -743,6 +793,15 @@ impl Config {
         self
     }
 
+    /// Enable the usage accounting spool (`ACCOUNTING_DIR`) with the
+    /// given directory and bounded hand-off queue capacity (clamped to
+    /// >= 1); `None` disables it (the default).
+    pub fn with_accounting(mut self, dir: Option<PathBuf>, queue_size: usize) -> Self {
+        self.accounting_dir = dir;
+        self.accounting_queue_size = queue_size.max(1);
+        self
+    }
+
     /// The prefilter plugin specs to load from the `lpcache-plugins`
     /// registry, in evaluation order:
     /// - when `PLUGINS` is set, its JSON array is parsed and used as-is
@@ -757,7 +816,9 @@ impl Config {
     /// a `request_log` spec, one is appended (a spec in `PLUGINS` always
     /// wins: its params are used as-is). When `REQUEST_PAYLOAD_DIR` is set
     /// and the list does not already contain a `payload_log` spec, one is
-    /// appended the same way.
+    /// appended the same way. When `ACCOUNTING_DIR` is set and the list
+    /// does not already contain an `accounting` spec, one is appended the
+    /// same way.
     ///
     /// An empty list means no prefilter and no request logging (the
     /// default). `Err` when `PLUGINS` is set but is not a JSON array of
@@ -801,6 +862,9 @@ impl Config {
         if self.request_payload_dir.is_some() && !specs.iter().any(|s| s.name == "payload_log") {
             specs.push(self.payload_log_spec());
         }
+        if self.accounting_dir.is_some() && !specs.iter().any(|s| s.name == "accounting") {
+            specs.push(self.accounting_spec());
+        }
         Ok(specs)
     }
 
@@ -829,6 +893,21 @@ impl Config {
         PluginSpec::new(
             "payload_log",
             serde_json::json!({ "dir": self.request_payload_dir.as_ref().expect("set").to_string_lossy() }),
+        )
+    }
+
+    /// The `accounting` plugin spec synthesized from the
+    /// `ACCOUNTING_DIR` / `ACCOUNTING_QUEUE_SIZE` settings (used by
+    /// [`Config::plugin_specs`] when `ACCOUNTING_DIR` is set and
+    /// `PLUGINS` has no `accounting` spec).
+    fn accounting_spec(&self) -> lpcache_plugins::PluginSpec {
+        use lpcache_plugins::PluginSpec;
+        PluginSpec::new(
+            "accounting",
+            serde_json::json!({
+                "dir": self.accounting_dir.as_ref().expect("set").to_string_lossy(),
+                "queue_size": self.accounting_queue_size,
+            }),
         )
     }
 
@@ -1103,6 +1182,24 @@ impl Config {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
+            // Unset / blank dir = accounting disabled.
+            accounting_dir: vars
+                .get("ACCOUNTING_DIR")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            accounting_queue_size: env_accounting_queue_size(vars),
+            // Unset / blank file = identity checking disabled.
+            identity_file: vars
+                .get("LPCACHE_IDENTITY_FILE")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            identity_import_file: vars
+                .get("LPCACHE_IDENTITY_IMPORT_FILE")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
             pd_disaggregation: env_bool(vars, "PD_DISAGGREGATION", DEFAULT_PD_DISAGGREGATION),
             pd_decode_mode: env_pd_decode_mode(vars),
             pd_prefill_max_tokens: env_int(
@@ -1159,6 +1256,23 @@ fn env_stream_queue_size(vars: &HashMap<String, String>) -> usize {
             DEFAULT_STREAM_QUEUE_SIZE
         );
         DEFAULT_STREAM_QUEUE_SIZE
+    } else {
+        n
+    }
+}
+
+/// Parse `ACCOUNTING_QUEUE_SIZE` (the bounded hand-off queue capacity of
+/// the usage accounting spool): like [`env_int`], but the value must be
+/// at least 1 — a queue capacity of 0 would drop every record, so `0`
+/// (as well as invalid values) falls back to the default with a warning.
+fn env_accounting_queue_size(vars: &HashMap<String, String>) -> usize {
+    let n = env_int(vars, "ACCOUNTING_QUEUE_SIZE", DEFAULT_ACCOUNTING_QUEUE_SIZE);
+    if n == 0 {
+        tracing::warn!(
+            "env ACCOUNTING_QUEUE_SIZE=0 is not allowed (capacity must be >= 1), using {}",
+            DEFAULT_ACCOUNTING_QUEUE_SIZE
+        );
+        DEFAULT_ACCOUNTING_QUEUE_SIZE
     } else {
         n
     }
@@ -1338,6 +1452,10 @@ impl Cli {
                 "--request-log-keep" => cli.request_log_keep = Some(value),
                 "--request-log-fields" => cli.request_log_fields = Some(value),
                 "--request-payload-dir" => cli.request_payload_dir = Some(value),
+                "--accounting-dir" => cli.accounting_dir = Some(value),
+                "--accounting-queue-size" => cli.accounting_queue_size = Some(value),
+                "--identity-file" => cli.identity_file = Some(value),
+                "--identity-import-file" => cli.identity_import_file = Some(value),
                 "--pd-disaggregation" => cli.pd_disaggregation = Some(value),
                 "--pd-decode-mode" => cli.pd_decode_mode = Some(value),
                 "--pd-prefill-max-tokens" => cli.pd_prefill_max_tokens = Some(value),
@@ -1391,6 +1509,10 @@ Options:
   --request-log-keep <N>        REQUEST_LOG_KEEP     rotated generations retained (default 5, 0 = keep all)
   --request-log-fields <LIST>   REQUEST_LOG_FIELDS   comma-separated ordered subset of XLF field names (default: all fields)
   --request-payload-dir <PATH>  REQUEST_PAYLOAD_DIR  write each chat request's raw payload to a unique file in this directory as it arrives (relative paths resolve against the CWD, created at startup; default: disabled)
+  --accounting-dir <PATH>       ACCOUNTING_DIR       append one compact JSONL usage record per finished request to the daily spool file in this directory (relative paths resolve against the CWD, created at startup; aggregated out-of-process by `lpcache-accountant`; default: disabled)
+  --accounting-queue-size <N>   ACCOUNTING_QUEUE_SIZE  bounded hand-off queue capacity of the accounting spool (records beyond it are dropped and counted — accounting never blocks the request path; default 4096, must be >= 1)
+  --identity-file <PATH>        LPCACHE_IDENTITY_FILE  authenticate callers against the pre-hashed API keys in this JSON file ({"identities": [{"id", "key_sha256", "tags"}]}): 401 without a valid `Authorization: Bearer <key>`; the check is a sha256 + hashmap probe (never blocks the request path); manage tenants via /_control/identity/{list,reload,add,remove} (default: disabled)
+  --identity-import-file <PATH> LPCACHE_IDENTITY_IMPORT_FILE  bootstrap list of identities with raw or pre-hashed keys ({"identities": [{"id", "key" | "key_sha256", "tags"}]}): merged into the identity registry at startup (raw keys are hashed, never stored) and persisted to the identity file; requires --identity-file (default: none)
   --pd-disaggregation <BOOL>    PD_DISAGGREGATION    split big requests into prefill + decode tasks routed to (possibly different) slots (default false)
   --pd-decode-mode <MODE>       PD_DECODE_MODE       decode placement: fused | sticky | disagg (default sticky)
   --pd-prefill-max-tokens <N>   PD_PREFILL_MAX_TOKENS max_tokens bound of the prefill task's bounded chat call (default 0)
@@ -1511,6 +1633,10 @@ Notes:
             ("REQUEST_LOG_KEEP", &self.request_log_keep),
             ("REQUEST_LOG_FIELDS", &self.request_log_fields),
             ("REQUEST_PAYLOAD_DIR", &self.request_payload_dir),
+            ("ACCOUNTING_DIR", &self.accounting_dir),
+            ("ACCOUNTING_QUEUE_SIZE", &self.accounting_queue_size),
+            ("LPCACHE_IDENTITY_FILE", &self.identity_file),
+            ("LPCACHE_IDENTITY_IMPORT_FILE", &self.identity_import_file),
             ("PD_DISAGGREGATION", &self.pd_disaggregation),
             ("PD_DECODE_MODE", &self.pd_decode_mode),
             ("PD_PREFILL_MAX_TOKENS", &self.pd_prefill_max_tokens),
@@ -2291,6 +2417,178 @@ mod tests {
         );
         // missing value is an error
         assert!(Cli::parse(vec!["--request-payload-dir".to_string()]).is_err());
+    }
+
+    #[test]
+    fn accounting_dir_env_and_spec() {
+        // default: disabled, default queue size
+        assert!(
+            Config::from_env_map(&HashMap::new())
+                .accounting_dir
+                .is_none()
+        );
+        assert_eq!(
+            Config::from_env_map(&HashMap::new()).accounting_queue_size,
+            DEFAULT_ACCOUNTING_QUEUE_SIZE
+        );
+        // env value (surrounding whitespace trimmed)
+        let c = Config::from_env_map(&vars(&[("ACCOUNTING_DIR", " /var/spool  ")]));
+        assert_eq!(
+            c.accounting_dir.as_deref().map(|p| p.to_str().unwrap()),
+            Some("/var/spool")
+        );
+        // blank = disabled
+        assert!(
+            Config::from_env_map(&vars(&[("ACCOUNTING_DIR", "   ")]))
+                .accounting_dir
+                .is_none()
+        );
+        // queue size: value; 0 and invalid fall back to the default
+        assert_eq!(
+            Config::from_env_map(&vars(&[("ACCOUNTING_QUEUE_SIZE", "64")])).accounting_queue_size,
+            64
+        );
+        assert_eq!(
+            Config::from_env_map(&vars(&[("ACCOUNTING_QUEUE_SIZE", "0")])).accounting_queue_size,
+            DEFAULT_ACCOUNTING_QUEUE_SIZE
+        );
+        assert_eq!(
+            Config::from_env_map(&vars(&[("ACCOUNTING_QUEUE_SIZE", "oops")])).accounting_queue_size,
+            DEFAULT_ACCOUNTING_QUEUE_SIZE
+        );
+        // synthesized spec, appended after the payload_log spec when both
+        // are enabled
+        let c = Config::from_env_map(&vars(&[
+            ("REQUEST_PAYLOAD_DIR", "/var/payloads"),
+            ("ACCOUNTING_DIR", "/var/spool"),
+        ]));
+        let specs = c.plugin_specs().expect("specs");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].name, "payload_log");
+        assert_eq!(specs[1].name, "accounting");
+        assert_eq!(specs[1].params["dir"], "/var/spool");
+        assert_eq!(specs[1].params["queue_size"], DEFAULT_ACCOUNTING_QUEUE_SIZE);
+        // an explicit PLUGINS entry wins for prefilter selection; the
+        // accounting spec is still appended (as with request_log /
+        // payload_log)
+        let c = Config::from_env_map(&vars(&[
+            (
+                "PLUGINS",
+                r#"[{"name":"keyword","params":{"keywords":["a"]}}]"#,
+            ),
+            ("ACCOUNTING_DIR", "/var/spool"),
+        ]));
+        let specs = c.plugin_specs().expect("specs");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].name, "keyword");
+        assert_eq!(specs[1].name, "accounting");
+        // a PLUGINS accounting spec is kept as-is (its params win)
+        let c = Config::from_env_map(&vars(&[
+            (
+                "PLUGINS",
+                r#"[{"name":"accounting","params":{"dir":"/other"}}]"#,
+            ),
+            ("ACCOUNTING_DIR", "/var/spool"),
+        ]));
+        let specs = c.plugin_specs().expect("specs");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].params["dir"], "/other");
+    }
+
+    #[test]
+    fn identity_file_cli_and_env() {
+        let cli = Cli::parse(vec![
+            "--identity-file".to_string(),
+            "/etc/lpcache/identities.json".to_string(),
+        ])
+        .unwrap();
+        let merged = cli.merged_env(&HashMap::new());
+        assert_eq!(
+            merged.get("LPCACHE_IDENTITY_FILE").map(|s| s.as_str()),
+            Some("/etc/lpcache/identities.json")
+        );
+        let c = Config::from_env_map(&vars(&[(
+            "LPCACHE_IDENTITY_FILE",
+            " /etc/lpcache/identities.json ",
+        )]));
+        assert_eq!(
+            c.identity_file.as_deref(),
+            Some(std::path::Path::new("/etc/lpcache/identities.json"))
+        );
+        // Blank / unset = identity checking disabled.
+        assert!(
+            Config::from_env_map(&vars(&[("LPCACHE_IDENTITY_FILE", "  ")]))
+                .identity_file
+                .is_none()
+        );
+        assert!(Config::from_env_map(&HashMap::new()).identity_file.is_none());
+    }
+
+    #[test]
+    fn identity_import_file_cli_and_env() {
+        let cli = Cli::parse(vec![
+            "--identity-import-file".to_string(),
+            "/etc/lpcache/import.json".to_string(),
+        ])
+        .unwrap();
+        let merged = cli.merged_env(&HashMap::new());
+        assert_eq!(
+            merged.get("LPCACHE_IDENTITY_IMPORT_FILE").map(|s| s.as_str()),
+            Some("/etc/lpcache/import.json")
+        );
+        let c = Config::from_env_map(&vars(&[(
+            "LPCACHE_IDENTITY_IMPORT_FILE",
+            " /etc/lpcache/import.json ",
+        )]));
+        assert_eq!(
+            c.identity_import_file.as_deref(),
+            Some(std::path::Path::new("/etc/lpcache/import.json"))
+        );
+        // Blank / unset = no bootstrap import.
+        assert!(
+            Config::from_env_map(&vars(&[("LPCACHE_IDENTITY_IMPORT_FILE", "  ")]))
+                .identity_import_file
+                .is_none()
+        );
+        assert!(Config::from_env_map(&HashMap::new()).identity_import_file.is_none());
+    }
+
+    #[test]
+    fn accounting_dir_cli() {
+        let cli = Cli::parse(vec![
+            "--accounting-dir".to_string(),
+            "/var/spool".to_string(),
+            "--accounting-queue-size".to_string(),
+            "128".to_string(),
+        ])
+        .unwrap();
+        let merged = cli.merged_env(&HashMap::new());
+        assert_eq!(
+            merged.get("ACCOUNTING_DIR").map(|s| s.as_str()),
+            Some("/var/spool")
+        );
+        assert_eq!(
+            merged.get("ACCOUNTING_QUEUE_SIZE").map(|s| s.as_str()),
+            Some("128")
+        );
+        // `--flag=value` form
+        let cli = Cli::parse(vec!["--accounting-dir=/var/spool".to_string()]).unwrap();
+        assert_eq!(
+            cli.merged_env(&HashMap::new())
+                .get("ACCOUNTING_DIR")
+                .map(|s| s.as_str()),
+            Some("/var/spool")
+        );
+        // CLI wins over env
+        let cli = Cli::parse(vec!["--accounting-dir".to_string(), "/cli".to_string()]).unwrap();
+        let merged = cli.merged_env(&vars(&[("ACCOUNTING_DIR", "/env")]));
+        let c = Config::from_env_map(&merged);
+        assert_eq!(
+            c.accounting_dir.as_deref().map(|p| p.to_str().unwrap()),
+            Some("/cli")
+        );
+        // missing value is an error
+        assert!(Cli::parse(vec!["--accounting-dir".to_string()]).is_err());
     }
 
     #[test]

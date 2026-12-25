@@ -18,7 +18,8 @@ lpcache is a **KV-cache-aware, OpenAI-compatible reverse proxy** for one or
 more llama.cpp (`llama-server`) backends. It speaks the OpenAI
 `/v1/chat/completions` and `GET /v1/models` surface to clients and adds a
 small set of **operator endpoints** under `/_control/` (backend
-drain/resume, KV-cache pin/unpin) plus optional **dashboard** routes.
+drain/resume, KV-cache pin/unpin, caller-identity management) plus
+optional **dashboard** routes.
 
 - **Base URL:** `http://<host>:<PORT>` — the proxy listens on `0.0.0.0:PORT`
   (default `PORT=8081`; see [PARAMETERS.md](../PARAMETERS.md)).
@@ -30,6 +31,10 @@ drain/resume, KV-cache pin/unpin) plus optional **dashboard** routes.
 - **Content types:** all request/response bodies are JSON
   (`application/json`) except streaming responses, which are
   `text/event-stream`.
+- **Caller auth (optional):** with `LPCACHE_IDENTITY_FILE` set, every
+  route except the `/_control/` operator routes and the dashboard's own
+  routes requires `Authorization: Bearer <api key>` — a missing or
+  invalid credential is a `401` before any backend work (see §6).
 - **Auth:** the proxy has **no client authentication of its own**. Run it on a
   trusted network. An optional `LLAMA_API_KEY`/`API_KEY` is used only for the
   proxy→backend hop.
@@ -72,12 +77,21 @@ drain/resume, KV-cache pin/unpin) plus optional **dashboard** routes.
 | `POST` | `/_control/backends/{index}/resume` | Re-join backend `{index}` | Yes |
 | `POST` | `/_control/meta/pin` | Pin a cached KV entry (exclude from cleanup) | Yes |
 | `POST` | `/_control/meta/unpin` | Release a pin | Yes |
+| `GET` | `/_control/identity/list` | List the configured caller identities (hashes only) | Yes (503 when identity is disabled) |
+| `POST` | `/_control/identity/reload` | Re-read the identity file (revoke without a restart) | Yes (503 when identity is disabled) |
+| `POST` | `/_control/identity/add` | Add one or more identities (raw or pre-hashed keys) | Yes (503 when identity is disabled) |
+| `POST` | `/_control/identity/remove` | Remove an identity | Yes (503 when identity is disabled) |
 | `GET` | `{path}` (default `/dashboard`) | Real-time statistics web page | Only when the `dashboard` plugin is loaded |
 | `GET` | `{path}/api/stats` (default `/dashboard/api/stats`) | JSON the dashboard polls | Only when the `dashboard` plugin is loaded |
 
 `/_control/` traffic and the dashboard's own routes are **excluded** from the
 request log and from the dashboard's aggregates: they are operator/observability
 traffic, not proxied traffic.
+
+When an identity file is loaded (§6), every route **except** these operator
+routes and the dashboard's own routes requires a valid
+`Authorization: Bearer <api key>` — a missing or invalid credential is a
+`401` before any backend work.
 
 ---
 
@@ -150,7 +164,7 @@ Example:
 
 The pipeline (details in the [Architecture](architecture.md) doc):
 
-1. **Parse** the body and compute the request's **KV cache key** (see §8) and
+1. **Parse** the body and compute the request's **KV cache key** (see §9) and
    word count.
 2. **Model routing:** with model-aware routing, the request's `model` must
    match a configured backend `model_id` (case-insensitive) or the request is
@@ -263,6 +277,7 @@ passed through with its status and a `{"error": <raw body>}` payload).
 | Status | Meaning | Trigger |
 |---|---|---|
 | `400` | Bad request | Body cannot be read; a prefilter plugin rejects the request (e.g. a blocked keyword); malformed `/_control` bodies (see §5) |
+| `401` | Unauthorized | When an identity file is loaded: a missing or invalid `Authorization: Bearer <api key>` (see §6) |
 | `404` | Not found | Model-aware routing and the request's `model` matches no configured id; out-of-range backend index on `/_control/backends/{index}/*`; pin of a key with no meta file |
 | `422` | Unprocessable entity | Request body is not valid JSON, or is not a JSON object |
 | `500` | Internal error | Backend connection failure after retry; backend non-2xx on a non-stream request; KV-cache save failure; a coalesced leader task died; meta file unreadable on pin |
@@ -380,7 +395,7 @@ Both take the same body:
 
 | Status | Trigger |
 |---|---|
-| `400` | Body is not `{"key": "<non-empty string>"}` — `{"error": "body must be {\"key\": \"<64-hex sha256>\"}"}` |
+| `400` | Body is not `{"key": "<non-empty string>"}`, or the key is not exactly 64 lowercase hex characters (the key names the meta file under `META_DIR` — anything else is rejected before any disk access) — `{"error": "body must be {\"key\": \"<64-hex sha256>\"}"}` |
 | `404` | The key has no meta file (already cleaned up) — `{"error": "no meta file for this key — …"}` |
 | `400` | The meta file is corrupt/unreadable — `{"error": "meta file unreadable: …"}` |
 | `500` | The pin task failed — `{"error": "pin task failed: …"}` |
@@ -391,20 +406,98 @@ and its Pin/Unpin button POSTs it to these endpoints.
 
 ---
 
-## 6. Dashboard (optional)
+## 6. Caller identity (optional)
+
+Caller authentication against a file of **pre-hashed** API keys — enabled
+with `LPCACHE_IDENTITY_FILE` / `--identity-file <PATH>`. The file maps
+tenant ids to the sha256 (64 hex, lowercase) of the key each tenant
+presents as `Authorization: Bearer <key>`; raw keys are never stored, so
+a leaked identity file does not leak credentials:
+
+```json
+{
+  "identities": [
+    { "id": "team-a", "key_sha256": "<64-hex sha256 of the key>", "tags": ["team:infra"] }
+  ]
+}
+```
+
+`id` must be unique; `tags` is free-form and informational. A malformed
+identity file **at startup** is a startup error; a file that turns corrupt
+**after a good load** fails `reload` and keeps the running snapshot
+(fail-safe).
+
+A one-shot bootstrap file (`LPCACHE_IDENTITY_IMPORT_FILE` /
+`--identity-import-file <PATH>`) uses the same shape, but entries may
+carry a **raw** `"key"` instead of `"key_sha256"` (exactly one of the
+two; raw keys are hashed on load and never stored) — the import is merged
+into the identity file at startup and persisted.
+
+### 6.1 Request gating
+
+When a registry is loaded, **every route except the `/_control/` operator
+routes and the dashboard's own routes** requires a valid credential:
+
+| Condition | Response |
+|---|---|
+| No `Authorization` header / not a bearer credential / empty key | `401 {"error":"missing Authorization: Bearer <api key>"}` (reason `missing_api_key`) |
+| Bearer key not in the identity file | `401 {"error":"invalid API key"}` (reason `invalid_api_key`) |
+| Valid key | the request proceeds; the tenant (id + tags) is attached to it for attribution |
+
+The lookup is one sha256 + one hashmap probe into an immutable snapshot —
+no file I/O and no `await`, so identity checking never blocks request
+processing. The reason codes flow into the request log / dashboard /
+accounting records.
+
+### 6.2 `GET /_control/identity/list`
+
+The configured tenants: `200
+{"identities":[{"id":…,"key_sha256":…,"tags":[…]}]}` — hashes only,
+never raw keys. `503` when identity is disabled.
+
+### 6.3 `POST /_control/identity/reload`
+
+Re-reads the identity file (on `spawn_blocking`) and swaps the snapshot —
+edits to the file (e.g. a revoked key) take effect **without a restart**.
+`200 {"ok":true}`; a corrupt file keeps the old snapshot; `500` when the
+file cannot be read; `503` when disabled.
+
+### 6.4 `POST /_control/identity/add`
+
+Adds one tenant or a bulk list (an existing id is replaced): a single
+entry `{"id":…,"key"|"key_sha256":…,"tags":[…]}` or
+`{"identities":[…]}`. Every entry goes through the same validation (raw
+`"key"` hashed on load; exactly one key form; unique id), lands in an
+all-or-nothing `add_all`, then the file is persisted (on
+`spawn_blocking`). `200 {"ok":true,"added":N}`; `400` on a bad entry
+(nothing lands); `500` when the persist fails; `503` when disabled.
+
+### 6.5 `POST /_control/identity/remove`
+
+Removes a tenant: body `{"id":"<tenant>"}` → `200
+{"ok":true,"removed":<bool>}` (the removal is persisted); `400` on a bad
+body; `503` when disabled.
+
+The identity routes are themselves **excluded** from the gating (the
+trusted-network operator posture of the other `/_control` routes) and
+from the request log / dashboard / accounting aggregates.
+
+---
+
+## 7. Dashboard (optional)
 
 Mounted only when a `dashboard` plugin spec is present in `PLUGINS`. The
 plugin serves a **self-contained** statistics page (inline CSS/JS, no external
 assets — safe for air-gapped boxes) and a JSON stats endpoint the page polls.
 
-### 6.1 `GET {path}` (default `GET /dashboard`)
+### 7.1 `GET {path}` (default `GET /dashboard`)
 
 Returns the HTML page: `200 OK`, `Content-Type: text/html; charset=utf-8`.
 The `path` is configurable via the plugin's `path` param (default
 `/dashboard`); when customised, the default path is **not** mounted and the
 page references its own `{path}/api/stats`.
 
-### 6.2 `GET {path}/api/stats`
+### 7.2 `GET {path}/api/stats`
 
 Returns `200 OK`, `application/json`: the proxy's live state (a
 `ProxyStatus` snapshot) merged with the plugin's per-request aggregates.
@@ -465,7 +558,7 @@ With `?since`, the range-scoped aggregates are served under `range.*`
 
 ---
 
-## 7. Request log (optional)
+## 8. Request log (optional)
 
 When the `request_log` plugin is enabled (a `request_log` spec in `PLUGINS`,
 or `REQUEST_LOG=true`), **every** finished request — success, error, reject,
@@ -505,9 +598,9 @@ The built-in plugin size-rotates the file (`max_bytes` / `keep` params).
 
 ---
 
-## 8. On-disk formats
+## 9. On-disk formats
 
-### 8.1 KV cache key
+### 9.1 KV cache key
 
 The cache key is `sha256(model_id + "\n" + raw_prefix)` as a 64-hex string,
 where:
@@ -522,16 +615,31 @@ Block hashes (used for LCP candidate selection) are SHA256 of each
 `WORDS_PER_BLOCK`-word chunk of the lowercased `\w+` word list of
 `raw_prefix`.
 
-### 8.2 KV cache files
+### 9.2 KV cache files
 
 llama.cpp writes the real KV cache to the backend's `--slot-save-path`
 directory under the basename `{lowercase(model_id)}_{key}` (no extension).
 The model prefix keeps different models' caches apart in a shared save dir.
 
-### 8.3 Meta files
+The model prefix is **filesystem-sanitized** (`hashing::sanitize_model_prefix`):
+every character outside `[a-z0-9._-]` becomes `_`, dot runs collapse to one,
+the id is lowercased. A backend reporting its model as a full path (llama-server
+launched with `-m /data/models/Llama-3.2-1B.gguf`) therefore still yields a
+basename that passes llama-server's own filename validation
+(`fs_validate_filename`: no `/` `\` `:` `*` `?` `"` `<` `>` `|`, no control
+characters or Unicode lookalikes, no `..`, ≤ 255 bytes, no leading/trailing
+space or trailing `.`) — without it the backend rejects every save with
+`400 Invalid filename` and `Path::join` would treat the leading-`/` name as
+absolute, escaping the save dir. Sanitization never changes the cache key
+(computed over the raw model id), and distinct models can never collide on a
+sanitized prefix: the key already embeds the raw id. The same rule applies to
+the meta-file basename (§9.3) and the result-cache entry name.
+
+### 9.3 Meta files
 
 In `META_DIR` (default `kv_meta`), one file per cached key named
-`{lowercase(model_id)}_{key}.meta.json`, holding:
+`{lowercase(model_id)}_{key}.meta.json` (the model prefix is sanitized
+exactly like §9.2's KV basename), holding:
 
 ```json
 {
@@ -557,7 +665,7 @@ In `META_DIR` (default `kv_meta`), one file per cached key named
 
 ---
 
-## 9. Backend (llama-server) contract
+## 10. Backend (llama-server) contract
 
 lpcache drives each llama.cpp backend over its HTTP API. A backend must
 support **slot save/restore** to participate in KV caching:
@@ -582,7 +690,7 @@ the backend's slot pool size (`-np`).
 
 ---
 
-## 10. Client examples
+## 11. Client examples
 
 Self-contained, copy-paste-runnable examples for every endpoint, in six
 languages. Each targets a proxy at `http://127.0.0.1:8081` (change `BASE` /
@@ -595,12 +703,12 @@ pin/unpin), and the dashboard stats endpoint.
 | Bash | `curl` | any POSIX shell + `curl` |
 | Python | `requests` | Python 3.8+ (`pip install requests`) |
 | Node.js | global `fetch` | Node.js 18+ |
-| JavaScript | browser `fetch` | a browser (see the CORS note in §10.4) |
+| JavaScript | browser `fetch` | a browser (see the CORS note in §11.4) |
 | Java | `java.net.http.HttpClient` | JDK 11+ |
 | C# | `System.Net.Http` | .NET 8+ |
 | Rust | `reqwest` | stable Rust (`reqwest` with `json` + `stream`) |
 
-### 10.1 Bash (`curl`)
+### 11.1 Bash (`curl`)
 
 ```bash
 BASE=http://127.0.0.1:8081
@@ -633,7 +741,7 @@ curl -s $BASE/dashboard/api/stats
 curl -s "$BASE/dashboard/api/stats?since=0&backend=0"
 ```
 
-### 10.2 Python (`requests`)
+### 11.2 Python (`requests`)
 
 ```python
 import json
@@ -692,7 +800,7 @@ print(requests.post(f"{BASE}/_control/meta/unpin", json={"key": key}, timeout=30
 print(requests.get(f"{BASE}/dashboard/api/stats", timeout=30).json())
 ```
 
-### 10.3 Node.js (global `fetch`, Node 18+)
+### 11.3 Node.js (global `fetch`, Node 18+)
 
 Save as `lpcache-client.mjs` and run with `node lpcache-client.mjs`.
 
@@ -762,7 +870,7 @@ console.log(await (await post("/_control/meta/unpin", { key })).json());
 console.log(await (await fetch(`${BASE}/dashboard/api/stats`)).json());
 ```
 
-### 10.4 JavaScript (browser `fetch`)
+### 11.4 JavaScript (browser `fetch`)
 
 > **CORS note:** lpcache does not send `Access-Control-Allow-Origin` headers, so a
 > cross-origin `fetch` from a web page is blocked by the browser. Run this from a
@@ -828,7 +936,7 @@ await chat("Count to five.", { stream: true, onToken: (t) => (out.textContent +=
 //   await (await fetch(`${BASE}/dashboard/api/stats`)).json();
 ```
 
-### 10.5 Java (`java.net.http.HttpClient`, JDK 11+)
+### 11.5 Java (`java.net.http.HttpClient`, JDK 11+)
 
 ```java
 import java.net.URI;
@@ -899,7 +1007,7 @@ public class LpcacheClient {
 }
 ```
 
-### 10.6 C# (`System.Net.Http`, .NET 8+)
+### 11.6 C# (`System.Net.Http`, .NET 8+)
 
 ```csharp
 using System.Net.Http;
@@ -966,7 +1074,7 @@ Console.WriteLine(await unpin.Content.ReadAsStringAsync());
 Console.WriteLine(await http.GetStringAsync("/dashboard/api/stats"));
 ```
 
-### 10.7 Rust (`reqwest`)
+### 11.7 Rust (`reqwest`)
 
 A standalone client using `reqwest` — the same HTTP library the proxy builds
 on. Add to a Cargo project:
