@@ -817,7 +817,7 @@ accountant (`lpcache-accountant`) across unit, integration and doc tests
 | --- | --- | ---: | --- |
 | Core proxy units | `src/` | 165 | `cargo test -p lpcache --lib` |
 | Plugin library units | `plugins/src/` | 125 | `cargo test -p lpcache-plugins --lib` |
-| Proxy integration (end-to-end) | `tests/api.rs` | 89 | `cargo test -p lpcache --test api` |
+| Proxy integration (end-to-end) | `tests/api/` | 93 | `cargo test -p lpcache --test api` |
 | Backend-client integration | `tests/client.rs` | 15 | `cargo test -p lpcache --test client` |
 | Configurator units | `configurator/src/` | 31 | `cargo test -p lpcache-config` |
 | Accountant units | `accountant/src/` | 10 | `cargo test -p lpcache-accountant` |
@@ -989,7 +989,7 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
   non-JSON content-type, malformed/non-object bodies, HTTP errors), streaming
   (chunk reassembly, error status), save/restore status-code mapping, and
   trailing-slash base-URL normalization.
-- **`tests/api.rs` (89)** — the full proxy (axum app) in front of a mock
+- **`tests/api/` (93)** — the full proxy (axum app) in front of a mock
   llama.cpp backend:
   - *Basics* (2): configured model id on `/v1/models`, model defaulting.
   - *Cache lifecycle* (3): small request (no save/meta), big request (save +

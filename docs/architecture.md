@@ -658,7 +658,7 @@ runnable filters lives in [test-cases/](../test-cases/README.md)):
    `slot_manager` (52 async tests: selection tiers, locking, breaker,
    drain, save retries, PD task pools), and the plugin registry (specs,
    loading, chaining).
-3. **End-to-end** — `tests/api.rs`: the real axum router + real reqwest
+3. **End-to-end** — `tests/api/`: the real axum router + real reqwest
    client against an in-process `MockLlama` (the same mock as the
    `mock_llama` example) on free localhost ports: restore/save flows,
    pruning, failover, coalescing, prefilters, result cache, dashboard

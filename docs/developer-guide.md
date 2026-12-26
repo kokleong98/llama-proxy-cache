@@ -68,7 +68,7 @@ llama-proxy-cache/
 │       └── builtin/        # keyword, chain, result_cache, qwen_guard, llama,
 │                           # request_log, payload_log, accounting, dashboard
 ├── configurator/           # the lpcache-config crate (CLI + web config builder)
-├── tests/                  # integration tests (api.rs, client.rs) against MockLlama
+├── tests/                  # integration tests (api/ — themed e2e modules, client.rs) against MockLlama
 ├── examples/               # mock_llama.rs (local mock server), load_test.rs
 ├── test-cases/             # the regression-suite catalog (one page per suite)
 └── docs/                   # this documentation

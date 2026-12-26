@@ -9,7 +9,7 @@ available slot, optionally on different backends.
 (`SlotManager::acquire_pd`), the `PD_DISAGGREGATION` / `PD_DECODE_MODE` /
 `PD_PREFILL_MAX_TOKENS` flags, the `sticky` / `disagg` / `fused` decode
 modes and the fused fallback on every failure are implemented and tested
-(5 `slot_manager` unit tests + 2 `tests/api.rs` E2E tests — see
+(5 `slot_manager` unit tests + 2 `tests/api/` E2E tests — see
 [test-cases/06](../test-cases/06-slot-management.md) and
 [test-cases/07](../test-cases/07-api-e2e.md)). The prefill task reuses the
 **existing wire calls** — a bounded `chat` plus `action=save` (strategy
