@@ -9,7 +9,7 @@ use super::AppState;
 use super::logging::{
     PerfInner, PipelineLog, fill_perf_from_value, perf_from_outcome, with_pipeline_log,
 };
-use super::pipeline::run_pipeline;
+use super::pipeline::{RequestCtx, run_pipeline};
 use super::respond::{json_error, short16};
 use super::sse::{
     render_follower_json, render_stream_follower_terminal, sse_from_completion, sse_response_bytes,
@@ -147,33 +147,44 @@ pub(super) async fn chat(
         // model_id is taken from the first backend (used for cache keys only)
         state.clients[0].get_model_id().await
     };
-    // Lowercase model id for the KV filenames (`{kv_model}_{key}`); the
-    // slot manager also filters slot selection on it (model-aware routing).
-    let kv_model = backend_model_id.to_lowercase();
-
     let prefix = hashing::raw_prefix(&messages);
     let full_for_key = format!("{}\n{}", backend_model_id, prefix);
     let key = hashing::prefix_key_sha256(&full_for_key);
     let blocks = hashing::block_hashes_from_text(&prefix, state.config.words_per_block);
     let n_words = hashing::words_from_text(&prefix).len();
     let is_big = n_words > state.config.big_threshold_words;
+    // The request context the pipeline runs on — one owned bundle: the
+    // coalescing leader spawn moves it into its task as a single value.
+    // `kv_model` (the lowercase model id) addresses the KV filenames
+    // (`{kv_model}_{key}`); the slot manager also filters slot selection
+    // on it (model-aware routing).
+    let ctx = RequestCtx {
+        client_model: client_model.clone(),
+        backend_model_id: backend_model_id.clone(),
+        kv_model: backend_model_id.to_lowercase(),
+        key,
+        blocks,
+        prefix,
+        is_big,
+        n_words,
+    };
 
     // Payload log (when enabled): one file with this request's raw
     // payload (plus a paired `.headers` file), named with the request's
     // KV cache key.
-    state.log_payload(Some(&key), &raw, &headers);
+    state.log_payload(Some(&ctx.key), &raw, &headers);
 
     // Request log: the pipeline view of this request (carried in the
     // response's extensions to the request-log middleware); filled in as
     // far as the request gets.
     let mut pl = PipelineLog {
-        model: Some(client_model.clone()),
+        model: Some(ctx.client_model.clone()),
         stream: Some(stream),
         tenant,
-        key: Some(short16(&key)),
-        key_full: Some(key.clone()),
-        n_words: Some(n_words),
-        is_big: Some(is_big),
+        key: Some(short16(&ctx.key)),
+        key_full: Some(ctx.key.clone()),
+        n_words: Some(ctx.n_words),
+        is_big: Some(ctx.is_big),
         // Shared performance state (request log); filled in as the backend
         // response arrives.
         perf: Some(Arc::new(Mutex::new(PerfInner::default()))),
@@ -189,12 +200,12 @@ pub(super) async fn chat(
         let preq = PrefilterRequest {
             body: body.clone(),
             messages: Value::Array(messages.clone()),
-            model: client_model.clone(),
-            backend_model_id: backend_model_id.clone(),
+            model: ctx.client_model.clone(),
+            backend_model_id: ctx.backend_model_id.clone(),
             stream,
-            key: key.clone(),
-            n_words,
-            is_big,
+            key: ctx.key.clone(),
+            n_words: ctx.n_words,
+            is_big: ctx.is_big,
             headers,
         };
         match pf.check(&preq).await {
@@ -203,14 +214,15 @@ pub(super) async fn chat(
                 tracing::debug!(
                     "prefilter_accept filter={} key={}",
                     pf.name(),
-                    short16(&key)
+                    short16(&ctx.key)
                 );
             }
             PrefilterDecision::Reject { status, message } => {
                 tracing::info!(
-                    "prefilter_reject filter={} key={} status={status} n_words={n_words}",
+                    "prefilter_reject filter={} key={} status={status} n_words={}",
                     pf.name(),
-                    short16(&key)
+                    short16(&ctx.key),
+                    ctx.n_words
                 );
                 pl.cache_hit = Some(false);
                 pl.reason = Some("prefilter_reject".into());
@@ -218,10 +230,11 @@ pub(super) async fn chat(
             }
             PrefilterDecision::Serve { status, body } => {
                 tracing::info!(
-                    "prefilter_serve filter={} key={} status={status} stream={} n_words={n_words}",
+                    "prefilter_serve filter={} key={} status={status} stream={} n_words={}",
                     pf.name(),
-                    short16(&key),
-                    stream
+                    short16(&ctx.key),
+                    stream,
+                    ctx.n_words
                 );
                 pl.cache_hit = Some(true);
                 // The cached backend result carries the original
@@ -235,7 +248,7 @@ pub(super) async fn chat(
                 // non-2xx cached result is served as JSON (an error), since
                 // only a successful completion can be turned into a stream.
                 if stream && status == 200 {
-                    let sse = sse_from_completion(&body, &client_model);
+                    let sse = sse_from_completion(&body, &ctx.client_model);
                     return with_pipeline_log(sse_response_bytes(&sse), pl);
                 }
                 let st = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
@@ -252,18 +265,26 @@ pub(super) async fn chat(
     // leader's generated result (leader's sampling params, max_tokens, and
     // stream mode apply to the whole group).
     let grouped: Option<(String, Arc<Flight>)> = if state.config.coalesce_requests {
-        let fk = key.clone();
+        let fk = ctx.key.clone();
         let (flight, leader) = state.sf.enter(&fk);
         if leader {
-            tracing::info!("coalesce_lead key={} group={}", short16(&key), short16(&fk));
+            tracing::info!(
+                "coalesce_lead key={} group={}",
+                short16(&ctx.key),
+                short16(&fk)
+            );
             Some((fk, flight))
         } else {
-            tracing::info!("coalesce_join key={} group={}", short16(&key), short16(&fk));
+            tracing::info!(
+                "coalesce_join key={} group={}",
+                short16(&ctx.key),
+                short16(&fk)
+            );
             pl.coalesced = Some("follower");
             return with_pipeline_log(
                 follower_response(
                     flight,
-                    &client_model,
+                    &ctx.client_model,
                     stream,
                     state.config.stream_queue_size,
                     pl.perf.clone(),
@@ -283,32 +304,10 @@ pub(super) async fn chat(
         pl.coalesced = Some("leader");
         let state2 = state.clone();
         let body2 = body.clone();
-        let client_model2 = client_model.clone();
-        let backend_model_id2 = backend_model_id.clone();
-        let kv_model2 = kv_model.clone();
-        let key2 = key.clone();
-        let blocks2 = blocks.clone();
-        let prefix2 = prefix.clone();
         let pl2 = pl.clone();
         let grouped2 = Some((fk.clone(), Arc::clone(&flight)));
         let handle = tokio::spawn(async move {
-            run_pipeline(
-                &state2,
-                &body2,
-                &client_model2,
-                stream,
-                &backend_model_id2,
-                &kv_model2,
-                &key2,
-                &blocks2,
-                &prefix2,
-                is_big,
-                n_words,
-                t0,
-                grouped2,
-                pl2,
-            )
-            .await
+            run_pipeline(&state2, &body2, stream, &ctx, t0, grouped2, pl2).await
         });
         let (resp, outcome) = match handle.await {
             Ok(t) => t,
@@ -336,23 +335,7 @@ pub(super) async fn chat(
     }
 
     // Coalescing disabled: run inline (cancellation semantics unchanged).
-    let (resp, _outcome) = run_pipeline(
-        &state,
-        &body,
-        &client_model,
-        stream,
-        &backend_model_id,
-        &kv_model,
-        &key,
-        &blocks,
-        &prefix,
-        is_big,
-        n_words,
-        t0,
-        None,
-        pl,
-    )
-    .await;
+    let (resp, _outcome) = run_pipeline(&state, &body, stream, &ctx, t0, None, pl).await;
     resp
 }
 

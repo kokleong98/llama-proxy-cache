@@ -37,23 +37,35 @@ use tokio::sync::mpsc;
 /// ends). `pl` (the request log's pipeline view) is filled in with the
 /// slot-related fields plus the failure reason, and attached to the
 /// returned response.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_pipeline(
     state: &AppState,
     body: &Value,
-    client_model: &str,
     stream: bool,
-    backend_model_id: &str,
-    kv_model: &str,
-    key: &str,
-    blocks: &[String],
-    prefix: &str,
-    is_big: bool,
-    n_words: usize,
+    ctx: &RequestCtx,
     t0: Instant,
     grouped: Option<(String, Arc<Flight>)>,
     mut pl: PipelineLog,
 ) -> (Response, Option<SharedOutcome>) {
+    let RequestCtx {
+        client_model,
+        backend_model_id,
+        kv_model,
+        key,
+        blocks,
+        prefix,
+        is_big,
+        n_words,
+    } = ctx;
+    // Bind the fields at the types the body expects (the destructure
+    // above yields references through `ctx`).
+    let client_model: &str = client_model;
+    let backend_model_id: &str = backend_model_id;
+    let kv_model: &str = kv_model;
+    let key: &str = key;
+    let blocks: &[String] = blocks;
+    let prefix: &str = prefix;
+    let is_big = *is_big;
+    let n_words = *n_words;
     let mut restore_key: Option<String> = None;
     // The shared block prefix (in blocks) of the picked restore candidate
     // — feeds the `SKIP_SAVE_SIMILARITY_TH` post-request save-skip check.
@@ -500,6 +512,32 @@ pub(super) async fn run_pipeline(
         }
     }
     unreachable!("every attempt returns or schedules the retry")
+}
+
+/// The request context the chat handler computes (model routing, cache
+/// key, block hashes, size classification) and the pipeline runs on:
+/// one owned bundle threaded through the handler, the coalescing leader
+/// spawn (moved into its task as a single value) and the pipeline.
+pub(super) struct RequestCtx {
+    /// The model name the client asked for (echoed in responses).
+    pub client_model: String,
+    /// The backend model id the cache key and KV filenames are
+    /// addressed by.
+    pub backend_model_id: String,
+    /// The lowercase model id the KV files are addressed by
+    /// (`{kv_model}_{key}`); the slot manager also filters slot
+    /// selection on it (model-aware routing).
+    pub kv_model: String,
+    /// The request's cache key (64-hex sha256).
+    pub key: String,
+    /// The request's block hashes.
+    pub blocks: Vec<String>,
+    /// The concatenated message contents (the meta file's prefix).
+    pub prefix: String,
+    /// Whether the request is big (word count > the threshold).
+    pub is_big: bool,
+    /// The request's word count.
+    pub n_words: usize,
 }
 
 /// The dispatch state of one attempt: the slot the request runs on and
