@@ -92,7 +92,54 @@ Recorded counterparts (cargo suite) for each live check:
 Still mock-suite-only (they need multi-backend stacks or TCP-level fault
 injection, which a single real backend cannot provide): PD
 disaggregation, model-aware routing, failover/probe recovery,
-client-cancel aborts and the coalescing race edges.
+client-cancel aborts and the coalescing race edges — the full
+classification is in the audit below.
+
+### Coverage audit vs. the catalog (2026-12-26)
+
+Does the live harness contain every catalogued test case? **No — by
+design.** The audit classifies all 93 `tests/api/` E2E cases (names
+verified 1:1 against the test files) against the live checks; the other
+375 catalogued/uncatalogued tests are in-process unit mechanics
+(config/hashing/slot-manager/coalesce/kv internals, plugin factory &
+verdict-parsing units, registry loaders, XLF/spool rendering units) or
+separate crates (configurator 31, accountant 23, 3 doctests) — not
+externally observable by construction:
+
+| Status | Count | Meaning |
+|---|---|---|
+| **LIVE** | 17 | a live check asserts the same behaviour end-to-end |
+| **PARTIAL** | 6 | live exercises the area, not the specific assertion |
+| **Not implemented live** | 36 | implementable with config-spec variants or pre-seeded state (self-restore / similarity-save skips, prune pressure, startup scans, legacy-meta migration, log rotation, short-TTL cache, queue-size / flag-off / custom-path proxy variants, XLF field assertions, …) — future-extension candidates |
+| **Structurally mock-only** | 34 | need multi-backend topologies (PD, model routing, failover), faulty backends, TCP-level aborts, in-process introspection (restore-call counting, LRU, coalescing-group internals) or HTML/chart rendering |
+
+The 17 **LIVE** cases: `nonstream_small_request_no_save_no_meta`,
+`nonstream_big_request_saves_and_writes_meta`,
+`stream_request_passes_sse_and_saves_afterwards`,
+`invalid_json_body_rejected`,
+`coalesce_concurrent_identical_requests_single_backend_call` (via
+`coalesce.py`), `drain_all_backends_503s_fast_then_resume_recovers`,
+`dashboard_counters_update_after_requests`,
+`dashboard_page_and_stats_reachable`, `pin_endpoint_rejects_malformed_body`,
+`pin_endpoint_rejects_non_hex_keys`,
+`payload_log_writes_one_file_per_request`, `prefilter_accepts_clean_request`,
+`prefilter_is_case_insensitive_by_default`,
+`prefilter_rejects_keyword_request_before_backend`,
+`result_cache_no_cache_header_bypasses_the_cache`,
+`result_cache_serves_cached_result_without_backend`,
+`accounting_spool_writes_jsonl_records`.
+
+The 6 **PARTIAL**: `models_endpoint_returns_configured_id` (the readiness
+probe hits `/v1/models` but does not assert the id list),
+`identity_middleware_gates_requests_and_revokes_without_restart` (gating
+asserted live, revoke-without-restart not),
+`path_style_backend_model_id_yields_valid_kv_filenames` (sanitization
+asserted for the plain model id),
+`request_log_logs_failed_request_without_pipeline` (the 422 produces an
+XLF record live; its fields are not asserted), `request_log_writes_xlf_record`
+(structure + record shape asserted, not every field value),
+`accounting_records_kv_restore_and_resource_fields` (record shape
+asserted, not the resource-field values).
 
 ## Quickstart
 
@@ -161,6 +208,15 @@ directory.
 - `result_cache_hit_much_faster`'s 5× ratio needs a real backend's
   generation time — against an instant stand-in backend only the
   same-completion-id assertion is meaningful.
+- **Dry-running without a real server.** The harness can be exercised
+  against the `mock_llama` example (`cargo build --example mock_llama`;
+  then `mock_llama <port> <model-id> <kv-dir> [body-delay-ms]` with
+  `start-proxy.sh` pointed at it): `regression.sh` passes 41/42 (only
+  `result_cache_hit_much_faster` needs a real backend's generation time)
+  and `coalesce.py` passes when the mock has a body delay (e.g. `1500`)
+  so the follower joins the leader's in-flight window. `loadtest.py`
+  runs mechanically, but its unique-completion-id gate is
+  real-backend-only (the mock returns a fixed id).
 - `coalesce.py` needs a prompt above the big threshold (slow prefill on
   CPU) **and** a unique prompt per run — a stale `result_cache` entry
   would serve both requests and bypass coalescing (the cache is consulted
