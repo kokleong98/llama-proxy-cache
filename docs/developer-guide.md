@@ -166,7 +166,7 @@ For live end-to-end runs against a **real** `llama-server` + model
 (CPU-only by default), use the committed harness in
 [`tests/live/`](../tests/live/README.md): `start-server.sh` /
 `start-proxy.sh` bring the stack up, `regression.sh`, `coalesce.py` and
-`loadtest.py` verify identity, the prefilters, the result cache, KV-save
+`loadtest.py` verify identity, the keyword prefilter, the result cache, KV-save
 filename sanitization, pin/unpin, coalescing and throughput, and
 `stop.sh --purge` tears it down. A recorded scale run:
 [PLUGINS.md §6.8](../PLUGINS.md#68-scale-run-on-cpu-lpcache-0150).
@@ -583,7 +583,7 @@ a test) instead of running the `lpcache` binary:
   `Registry::with_builtins()`, register any custom factories into it, and use
   the loaders (`load_prefilters`, `load_request_loggers`, …) with your own
   `PluginSpec` list. This is exactly how the integration tests exercise the
-  production plugin path (see `tests/api.rs`).
+  production plugin path (see `tests/api/`).
 - **Full proxy** — depend on `lpcache`, build a `Config` (`Config::from_env`
   / `Config::from_cli` / the `with_*` test constructors), construct an
   `AppState` (config, backend clients, `SlotManager`, `SingleFlight`, the
@@ -606,7 +606,7 @@ function. Layering (simplest to most integration-heavy):
 - **Pure functions** — `hashing` (cache key, blocks, LCP, meta, pruning).
 - **Components** — `config`, `coalesce`, `kv_file_lock`, `slot_manager`,
   the plugin registry, the built-in plugins.
-- **End-to-end** — `tests/api.rs` (the real axum router in front of
+- **End-to-end** — `tests/api/` (the real axum router in front of
   `MockLlama`) and `tests/client.rs` (backend client HTTP behaviour).
 - **Live** (opt-in, not part of `cargo test`) — `tests/live/`: the harness
   scripts (see §2.5), run against a real `llama-server` + model.
@@ -616,8 +616,9 @@ Conventions to follow when adding tests:
 - **Unit tests** live in a `#[cfg(test)] mod tests` block in the source file
   and use in-memory fixtures (`tempfile`, a `Registry::with_builtins()`, a
   hand-built `Config` or `AppState`).
-- **Integration tests** in `tests/api.rs` build `AppState` in front of
-  `MockLlama` through the `make_state*` fixture family (there is a builder for
+- **Integration tests** under `tests/api/` build `AppState` in front of
+  `MockLlama` through the `make_state*` fixture family in
+  `tests/api/main.rs` (there is a builder for
   almost every feature combination — coalescing, stream queue size, prefilter,
   result cache, save dirs, request log, dashboard, multi-model, payload log).
   Reuse or extend an existing fixture rather than building state by hand.

@@ -66,7 +66,10 @@ instead of only in production.
 client, slot manager) → end-to-end flows (api). Unit tests use in-memory
 fakes (`TestClient`); integration tests run the real proxy router /
 `reqwest` client stack against `MockLlama`, with *real TCP* tests for
-client-disconnect behaviour.
+client-disconnect behaviour. A targeted **live** harness (`tests/live/`,
+opt-in — not part of `cargo test`) re-verifies the subset that needs a
+real `llama-server` and real disk (see
+[`tests/live/README.md`](../tests/live/README.md)).
 
 **Rust deviations from the Python original — each has dedicated tests:**
 

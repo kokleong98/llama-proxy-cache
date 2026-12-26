@@ -811,23 +811,23 @@ words appended — the second request logs
 The suite spans the core proxy (`lpcache`), the adapter plugin library
 (`lpcache-plugins`), the configurator (`lpcache-config`) and the usage
 accountant (`lpcache-accountant`) across unit, integration and doc tests
-— **436 passing tests** plus **2 ignored** doc tests:
+— **466 passing tests** plus **2 ignored** doc tests:
 
 | Suite | Location | Tests | Command |
 | --- | --- | ---: | --- |
-| Core proxy units | `src/` | 165 | `cargo test -p lpcache --lib` |
-| Plugin library units | `plugins/src/` | 125 | `cargo test -p lpcache-plugins --lib` |
+| Core proxy units | `src/` | 176 | `cargo test -p lpcache --lib` |
+| Plugin library units | `plugins/src/` | 127 | `cargo test -p lpcache-plugins --lib` |
 | Proxy integration (end-to-end) | `tests/api/` | 93 | `cargo test -p lpcache --test api` |
 | Backend-client integration | `tests/client.rs` | 15 | `cargo test -p lpcache --test client` |
 | Configurator units | `configurator/src/` | 31 | `cargo test -p lpcache-config` |
-| Accountant units | `accountant/src/` | 10 | `cargo test -p lpcache-accountant` |
+| Accountant units | `accountant/src/` | 23 | `cargo test -p lpcache-accountant` |
 | Plugin doc tests | `plugins/src/` | 3 (1 + 2 ignored) | `cargo test -p lpcache-plugins --doc` |
 
 Everything runs at once with `cargo test --workspace`. Narrow the run with a
 name filter (e.g. `cargo test -p lpcache --test api restore`) or add
 `-- --ignored` to also execute the ignored doctests.
 
-### Core proxy units — `lpcache` (165, `src/`)
+### Core proxy units — `lpcache` (176, `src/`)
 
 Unit tests live in `#[cfg(test)]` modules next to the code they cover.
 
@@ -893,7 +893,7 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
   (the memory gauges and disk counters; other/malformed lines ignored),
   saturating per-field delta, and live-sampling monotonicity.
 
-### Plugin library units — `lpcache-plugins` (125, `plugins/src/`)
+### Plugin library units — `lpcache-plugins` (127, `plugins/src/`)
 
 - **Registry** (`registry.rs`, 12): builtin registration and idempotent
   global registry, custom-plugin registration, unknown/wrong-kind errors,
@@ -968,7 +968,7 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
 - **Wizard** (`wizard.rs`, 3): the menu covers every action, host/port
   parsing, backend list line shapes.
 
-### Accountant units — `lpcache-accountant` (10, `accountant/src/`)
+### Accountant units — `lpcache-accountant` (23, `accountant/src/`)
 
 - **Aggregation engine** (`lib.rs`, 8): proxy-record deserialization
   (missing/unknown fields), spool-file day parsing, incremental consume
@@ -981,7 +981,7 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
   values, unknown options, invalid numbers) and the default snapshot/state
   paths under the spool dir.
 
-### Integration tests — `lpcache` (104, `tests/`)
+### Integration tests — `lpcache` (108, `tests/`)
 
 - **`tests/client.rs` (15)** — the built-in `llama` plugin's `LlamaClient`
   against the mock backend: model-id lookup (up/down), API-key authorization
@@ -1021,12 +1021,13 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
     call (1 under `lru`, 0 under `key_affinity`).
   - *`kv_cache` flag* (3): kv-disabled backends never save/restore (incl.
     stream save), restore prefers a kv-enabled backend.
-  - *Model-aware routing* (4): per-backend `model_id` routing (each model
+  - *Model-aware routing* (5): per-backend `model_id` routing (each model
     only runs on its backend, case-insensitive match), unknown model →
     404 listing the available ids (no backend call, no meta), `/v1/models`
-    listing the configured ids, and per-model cache isolation (keys and
+    listing the configured ids, per-model cache isolation (keys and
     `{model}_{key}` KV files differ per model, restores only touch the
-    owning backend).
+    owning backend), and a pre-model-prefix bare meta file migrating to
+    the prefixed name on the next save.
   - *Coalescing* (6): identical-request merge, generation-param independence,
     mixed stream/JSON sharing one call, shared stream group, off-flag
     per-request calls, fresh group after completion.
@@ -1065,17 +1066,23 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
     request log and aggregates, custom page path, and the restore/save API
     call durations in the stats payload, plus the per-backend PD `role` /
     `kv_cache` fields and the recent-requests PD column.
-  - *Accounting* (2): JSONL spool records per finished request (the usage
-    fields, the day's spool file) and `/_control/` operator routes excluded
-    from the spool.
-  - *KV pin control* (3): the dashboard's KV rows carry the full 64-hex
+  - *Accounting* (3): JSONL spool records per finished request (the usage
+    fields, the day's spool file, the KV restore + resource fields) and
+    `/_control/` operator routes excluded from the spool.
+  - *KV pin control* (4): the dashboard's KV rows carry the full 64-hex
     key for the pin control, the pin endpoint protects an entry from the
-    LRU prune, and rejects a malformed body.
+    LRU prune, and rejects a malformed body or a key that is not exactly
+    64 lowercase hex (before any disk access).
+  - *Identity* (1): the caller-identity middleware gates requests per
+    tenant key and revokes a key without a restart.
+  - *Filesystem-safe filenames* (1): a path-style backend model id yields
+    valid, sanitized KV filenames end to end (the model-prefix hardening
+    contract).
 
 ### Functional & load testing
 
-Beyond the automated suite, two examples give manual and load coverage against
-a running proxy:
+Beyond the automated suite, two examples and the live harness give manual
+and load coverage against a running proxy:
 
 - `mock_llama` — a mock llama.cpp backend (`/v1/models`,
   `/v1/chat/completions` JSON or SSE, `/slots/:id?action=save|restore`) —
@@ -1085,6 +1092,12 @@ a running proxy:
   three shared long prompts (so most requests hit the restore hot path) and
   prints a status breakdown plus latency percentiles (p50/p90/p99) and
   throughput.
+- [`tests/live/`](tests/live/README.md) — the committed **live-regression
+  harness**: `start-server.sh` / `start-proxy.sh` bring up a real
+  `llama-server` + model behind `lpcache` with the built-in plugin stack
+  and caller identity, and `regression.sh` / `coalesce.py` / `loadtest.py`
+  verify the real-server behaviours (KV filenames, pin control,
+  coalescing, throughput). Opt-in — not part of `cargo test`.
 
 ### Lints
 

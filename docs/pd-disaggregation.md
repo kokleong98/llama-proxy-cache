@@ -395,7 +395,7 @@ handoff vs. same-slot ratio, and transfer latency.
    (extend it with the prefill/save/restore hooks it already has).
 3. **Config:** `backends_role_parsed`; `backends_role_decode_requires_kv`;
    `pd_flags_env_and_cli`.
-4. **E2E (`tests/api.rs`):** a big request with `PD_DISAGGREGATION=true`:
+4. **E2E (`tests/api/chat.rs`):** a big request with `PD_DISAGGREGATION=true`:
    - `role=both` + `sticky` ⇒ `prefill-slot == decode-slot`, no save/restore
      calls, one slot held end-to-end (proves fused-equivalence);
    - prefill-only backend + `sticky` ⇒ handoff to a decode slot with

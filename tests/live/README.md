@@ -2,7 +2,7 @@
 
 A committed end-to-end harness that runs `lpcache` against a **real**
 `llama-server` and a **real** model on disk (CPU-only by default). It
-complements the mock-backend suite (`tests/api.rs`, `tests/client.rs`),
+complements the mock-backend suite (`tests/api/`, `tests/client.rs`),
 which needs neither, by exercising the real things mocks can't: real KV
 save/restore file names on disk, real llama-server filename validation,
 real disk-backed result cache, and real multi-request throughput.
@@ -16,7 +16,7 @@ This is the harness behind the recorded scale run in
 | File | Role |
 |---|---|
 | `start-server.sh` | start `llama-server` (CPU-only: `NGL=0`), wait for `/health` |
-| `start-proxy.sh` | start `lpcache` with the full built-in plugin stack (`keyword`, `result_cache`, `request_log`, `payload_log`, `dashboard`, `accounting`) + caller identity (two **ephemeral** tenants; `IDENTITY=off` disables it — open access, the proxy default) + `COALESCE_REQUESTS=true`, wait for readiness |
+| `start-proxy.sh` | start `lpcache` with the built-in plugin stack (`keyword`, `result_cache`, `request_log`, `payload_log`, `dashboard`, `accounting` — see *Coverage* below for the three built-ins it does not load) + caller identity (two **ephemeral** tenants; `IDENTITY=off` disables it — open access, the proxy default) + `COALESCE_REQUESTS=true`, wait for readiness |
 | `regression.sh` | targeted behaviour checks (see below) |
 | `coalesce.py` | coalescing proof: slow leader + follower → same completion id, `coalesced_followers` +1 |
 | `loadtest.py` | parameterized threaded load test (stdlib only): throughput, latency percentiles, unique completion ids, per-tenant key distribution |
@@ -32,6 +32,32 @@ big request (>500 words) 200 with KV + meta files written and **every**
 filename matching `[A-Za-z0-9._-]` · pin/unpin 200 round-trip on a real
 64-hex meta key · pin key-validation negatives (traversal / short /
 uppercase → 400).
+
+## Coverage vs. the mock suite
+
+The live harness is a **targeted** complement, not a superset: the
+`cargo test --workspace` suite (466 passing + 2 ignored; catalog:
+[test-cases/](../test-cases/README.md)) covers every regression scenario
+and all nine built-in plugins against `MockLlama`, and `regression.sh` +
+the Python tools re-verify end-to-end the subset only a real server and
+real disk can exercise (real KV file names + llama-server filename
+validation, a disk-backed result cache, real multi-request throughput):
+
+- **Asserted live:** identity gating (on and off), dashboard reachability +
+  tenant attribution, the `keyword` prefilter, `result_cache` miss→hit, KV
+  save + meta write with filesystem-safe filenames, pin/unpin + pin-key
+  validation, request coalescing (`coalesce.py`), and multi-request
+  throughput/latency (`loadtest.py`). The `llama` backend client is
+  exercised by every check — `main.rs` always builds the backend clients
+  through it (from `BACKENDS` or the `LLAMA_URL` fallback), even though no
+  explicit `llama` spec is in `PLUGINS`.
+- **Enabled but not asserted:** `request_log`, `payload_log` and
+  `accounting` run in the stack and write their artifacts under
+  `$ARTIFACTS` during a run (`lpcache-request.log`, `payloads/`, `spool/`),
+  but `regression.sh` does not check them — inspect them by hand after a run.
+- **Not in the live stack:** `qwen_guard` (needs a second guard
+  `llama-server`) and `chain` (nested prefilter specs) — both are covered
+  by plugin unit tests in the mock suite.
 
 ## Quickstart
 
@@ -62,9 +88,10 @@ ignored), `LPCACHE_BIN` (`<repo>/target/release/lpcache`), `ARTIFACTS`
 (`tests/live/artifacts`),
 `META_DIR` / `KV_DIR` / `RC_DIR` / `PAYLOAD_DIR` / `SPOOL_DIR` / `REQLOG`
 (under `ARTIFACTS`). `KV_DIR`/`META_DIR` must be overridden **consistently
-across all scripts** when changed. `loadtest.py` / `coalesce.py` /
-`regression.sh` take `--url`/`BASE` plus `--key` (default: sourced from
-`$ARTIFACTS/keys.env`).
+across all scripts** when changed. `coalesce.py` / `loadtest.py` take
+`--url` and a repeatable `--key` (defaults: `LPCACHE_URL`, then
+`$ARTIFACTS/keys.env`); `regression.sh` takes `BASE` and sources the
+tenant keys from `$ARTIFACTS/keys.env`.
 
 ## Artifacts & key safety
 
