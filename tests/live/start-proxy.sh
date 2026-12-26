@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Start lpcache in front of the harness llama-server with the built-in
+# Start lpcache in front of the harness llama-server fleet (the servers.env
+# BACKENDS JSON start-server.sh writes — else the single LLAMA_URL fallback)
+# with the built-in
 # plugin stack (keyword, chain wrapping a second keyword, result_cache with
 # cache_control, request_log, payload_log, dashboard, accounting) + request
 # coalescing (COALESCE_REQUESTS defaults to false — the harness needs it on)
@@ -47,8 +49,48 @@ if [ ! -x "$LPCACHE_BIN" ]; then
     echo "lpcache binary not found: $LPCACHE_BIN (run cargo build --release first)" >&2
     exit 1
 fi
-if ! curl -sf -o /dev/null --max-time 3 -H "Authorization: Bearer $LLAMA_API_KEY" \
-    "$LLAMA_URL/health"; then
+# --- fleet: start-server.sh writes servers.env (LPCACHE_BACKEND_URLS); when
+#     present the proxy fronts the whole fleet via its BACKENDS JSON (roles
+#     omitted = both, the proxy default; one shared KV dir; the identical
+#     -np/-c geometry is start-server.sh's job — the slot state file is
+#     geometry-dependent and cross-backend restores are rejected on a
+#     mismatch). Without it: the legacy single-backend LLAMA_URL fallback.
+# Backend liveness probe: a real llama-server serves /health; the mock_llama
+# example only serves /v1/models (the proxy's own probe route) — accept
+# either, so start-proxy.sh also works against the mock (dry-run note in
+# tests/live/README.md).
+backend_healthy() { # url
+    curl -sf -o /dev/null --max-time 3 -H "Authorization: Bearer $LLAMA_API_KEY" \
+        "$1/health" \
+        || curl -sf -o /dev/null --max-time 3 -H "Authorization: Bearer $LLAMA_API_KEY" \
+            "$1/v1/models"
+}
+
+SERVERS_ENV="$ARTIFACTS/servers.env"
+BACKENDS_JSON=""
+if [ -f "$SERVERS_ENV" ]; then
+    # shellcheck disable=SC1091
+    . "$SERVERS_ENV"
+fi
+if [ -n "${LPCACHE_BACKEND_URLS:-}" ]; then
+    BACKENDS_JSON="["
+    first=1
+    for u in $LPCACHE_BACKEND_URLS; do
+        if ! backend_healthy "$u"; then
+            echo "backend not healthy at $u — run start-server.sh first" >&2
+            exit 1
+        fi
+        [ "$first" -eq 0 ] && BACKENDS_JSON="$BACKENDS_JSON,"
+        BACKENDS_JSON="$BACKENDS_JSON{\"url\":\"$u\",\"n_slots\":$N_SLOTS,\"kv_cache\":true,\"slot_save_path\":\"$KV_DIR\"}"
+        first=0
+    done
+    BACKENDS_JSON="$BACKENDS_JSON]"
+    export BACKENDS="$BACKENDS_JSON"
+    # keys.env's LPCACHE_BACKEND_URL (the qwen_guard segment and pd_test.sh
+    # talk to one backend directly) = the fleet's first URL
+    LLAMA_URL="${LPCACHE_BACKEND_URLS%% *}"
+fi
+if [ -z "$BACKENDS_JSON" ] && ! backend_healthy "$LLAMA_URL"; then
     echo "backend not healthy at $LLAMA_URL — run start-server.sh first" >&2
     exit 1
 fi
@@ -128,6 +170,9 @@ for _ in $(seq 1 30); do
         "http://127.0.0.1:$LPCACHE_PORT/v1/models"; then
         echo "lpcache ready on http://127.0.0.1:$LPCACHE_PORT"
         echo "  dashboard : http://127.0.0.1:$LPCACHE_PORT/dashboard"
+        if [ -n "$BACKENDS_JSON" ]; then
+            echo "  backends  : $(echo $LPCACHE_BACKEND_URLS | wc -w | tr -d ' ')-instance fleet via BACKENDS JSON (shared KV dir $KV_DIR)"
+        fi
         if [ "$IDENTITY" = "on" ]; then
             echo "  tenants   : tenant-a / tenant-b (keys in $ARTIFACTS/keys.env — gitignored)"
             echo "  identity  : $ARTIFACTS/identities.json (pre-hashed keys only)"

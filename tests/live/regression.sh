@@ -25,7 +25,8 @@
 #                      malformed body (422) captured as *-nokey.*
 #  13. accounting    — JSONL spool record per finished request (usage fields)
 #  14. dashboard api — /api/stats counters (total/ok/big/streamed + recent rows)
-#  15. drain/resume  — fast 503 while every backend is drained, 200 after resume
+#                      + the backend fleet (every instance reported, none down)
+#  15. drain/resume  — fast 503 while the whole fleet is drained, 200 after
 #  16. qwen_guard    — self-contained segment (guard_mock.py stand-in + a
 #                      second proxy loading only qwen_guard): Unsafe verdict
 #                      400, Safe verdict 200, unparseable verdict fails open 200
@@ -435,18 +436,53 @@ ok = (c.get("total", 0) >= 1 and c.get("ok", 0) >= 1
       and isinstance(v.get("recent"), list) and len(v["recent"]) >= 1)
 print("ok" if ok else "bad-counters")')
 check_eq dashboard_stats_counters ok "$dash"
+# Fleet validity: the stats API must report every backend the proxy fronts
+# (the servers.env fleet when present, else 1) and none of them down.
+want_be=1
+if [ -f "$ARTIFACTS/servers.env" ]; then
+    # shellcheck disable=SC1091
+    . "$ARTIFACTS/servers.env"
+    want_be=$(echo $LPCACHE_BACKEND_URLS | wc -w | tr -d ' ')
+fi
+fleet=$(curl -s --max-time 10 "$BASE/dashboard/api/stats" | python3 -c '
+import json, sys
+try:
+    bes = json.load(sys.stdin)["proxy"]["backends"]
+    print(len(bes), sum(1 for b in bes if b.get("down")))
+except Exception:
+    print("ERR ERR")' 2>/dev/null || echo "ERR ERR")
+n_be=$(echo "$fleet" | cut -d" " -f1)
+n_down=$(echo "$fleet" | cut -d" " -f2)
+if [ "$n_be" = "$want_be" ] && [ "$n_down" = "0" ]; then
+    ok dashboard_backend_fleet "(= $want_be backends, 0 down)"
+else
+    bad dashboard_backend_fleet "expected [$want_be backends, 0 down] got [$n_be backends, $n_down down]"
+fi
 
-# --- 15. drain / resume: fast 503 while every backend is drained ---------------
-# Single-backend harness stack: draining backend 0 drains everything. Fresh
-# prompts (never cached, never served) so the 503 cannot come from a cache hit.
+# --- 15. drain / resume: fast 503 while the whole fleet is drained ---------------
+# Multi-backend fleet: drain ALL backends (the count from the dashboard's
+# backend list; drained backends are never fail-open candidates), then a
+# fresh-prompt request must 503; resume them all and the request must serve
+# 200. Fresh prompts (never cached, never served) so the 503 cannot come from
+# a cache hit.
+NB=$(curl -s --max-time 10 "$BASE/dashboard/api/stats" |
+    python3 -c 'import json,sys; print(len(json.load(sys.stdin)["proxy"]["backends"]))' 2>/dev/null || echo 1)
 b_drained=$(chat_body "drain probe one ($RUN)" 4)
 b_resumed=$(chat_body "drain probe two ($RUN)" 4)
-s=$(code_of POST "$BASE/_control/backends/0/drain" "" "{}")
-check_eq backend_drain_200 200 "$s"
+drain_bad=0
+for i in $(seq 0 $((NB - 1))); do
+    d=$(code_of POST "$BASE/_control/backends/$i/drain" "" "{}")
+    [ "$d" = "200" ] || drain_bad=$((drain_bad + 1))
+done
+if [ "$drain_bad" -eq 0 ]; then ok backend_drain_200 "(all $NB)"; else bad backend_drain_200 "$drain_bad/$NB drain calls != 200"; fi
 s=$(code_of POST "$BASE/v1/chat/completions" "$LPCACHE_KEY_A" "$b_drained")
 check_eq all_backends_drained_503 503 "$s"
-s=$(code_of POST "$BASE/_control/backends/0/resume" "" "{}")
-check_eq backend_resume_200 200 "$s"
+resume_bad=0
+for i in $(seq 0 $((NB - 1))); do
+    r=$(code_of POST "$BASE/_control/backends/$i/resume" "" "{}")
+    [ "$r" = "200" ] || resume_bad=$((resume_bad + 1))
+done
+if [ "$resume_bad" -eq 0 ]; then ok backend_resume_200 "(all $NB)"; else bad backend_resume_200 "$resume_bad/$NB resume calls != 200"; fi
 for _ in $(seq 1 5); do
     s=$(code_of POST "$BASE/v1/chat/completions" "$LPCACHE_KEY_A" "$b_resumed")
     [ "$s" = "200" ] && break

@@ -1094,12 +1094,15 @@ and load coverage against a running proxy:
   throughput.
 - [`tests/live/`](tests/live/README.md) — the committed **live-regression
   harness**: `start-server.sh` / `start-proxy.sh` bring up a real
-  `llama-server` + model behind `lpcache` with the built-in plugin stack
+  `llama-server` **fleet** (4 instances by default, one shared KV dir) +
+  model behind `lpcache` with the built-in plugin stack
   and caller identity, and `regression.sh` (16 check groups covering all
   nine built-in plugins — the XLF/payload/accounting artifacts, KV
-  filenames, streaming saves, pin control, drain/resume, the `qwen_guard`
-  verdict path), `coalesce.py` and `loadtest.py` verify the real-server
-  behaviours end to end. Opt-in — not part of `cargo test`.
+  filenames, streaming saves, pin control, whole-fleet drain/resume, the
+  `qwen_guard` verdict path), `coalesce.py`, `loadtest.py`, `kv_loadtest.py` (the
+  KV-cache save/restore load test) and `pd_test.sh` (the
+  PD-disaggregation check — it spawns its own second backend) verify the
+  real-server behaviours end to end. Opt-in — not part of `cargo test`.
 
 ### Lints
 

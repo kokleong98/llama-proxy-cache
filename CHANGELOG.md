@@ -55,16 +55,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   startup). Full endpoint reference: [API Specification
   §6](docs/api-spec.md#6-caller-identity-optional).
 - A committed **live-regression harness** (`tests/live/`): reproducible
-  end-to-end runs against a real `llama-server` + model (CPU-only by
-  default) — `start-server.sh` / `start-proxy.sh` (full built-in plugin
+  end-to-end runs against a real **fleet** of `llama-server` instances
+  (4 by default — `start-server.sh` starts them on consecutive ports
+  sharing one KV dir and geometry; `start-proxy.sh` fronts them via the
+  proxy's `BACKENDS` JSON, falling back to the single `LLAMA_URL` backend)
+  + model (CPU-only by default) — full built-in plugin
   stack + two **ephemeral** identity tenants + coalescing; raw tenant keys
   are generated per run and stay in the gitignored artifacts dir, the
   identity file carries pre-hashed keys only), `regression.sh` (identity
-  401/200, dashboard, keyword 400, result_cache miss→hit, big-request
-  filename sanitization, pin/unpin + key-validation negatives),
-  `coalesce.py` (slow-leader/follower proof via the dashboard counters)
-  and `loadtest.py` (parameterized threaded load test, stdlib only).
+  401/200, dashboard incl. a fleet-all-up check, keyword 400, result_cache
+  miss→hit, big-request filename sanitization, pin/unpin +
+  key-validation negatives, whole-fleet drain/resume),
+  `coalesce.py` (slow-leader/follower proof via the dashboard counters),
+  `loadtest.py` (parameterized threaded load test, stdlib only) and
+  `kv_loadtest.py` (KV-cache save/restore load test: a four-phase
+  concurrent workload — cold big saves, self-restore repeats,
+  prefix-candidate restores with save and with similarity-save-skip —
+  gated on HTTP 200s, set-diff accounting of new KV/meta file names,
+  dashboard counters and per-phase XLF restore fields against the real
+  backend).
   Usage: [`tests/live/README.md`](tests/live/README.md).
+- `tests/live/pd_test.sh` — a self-contained **PD-disaggregation live
+  check**: it spawns a second real `llama-server` (the decode-role backend,
+  sharing the harness KV dir for the save/restore handoff) plus three
+  PD-configured `lpcache` instances and reaps them on exit — disagg
+  (prefill→decode handoff: XLF `pd-mode=pd` / `prefill-slot` /
+  `kv-transfer-ms`, decode-pool routing, the decode's own-key wire restore,
+  SSE streaming through the decode task), fused (legacy equivalence) and
+  sticky (in-place, `role=both` fleet) segments. Closes the two mock-only
+  PD E2E catalog cases against real backends. Usage:
+  [`tests/live/README.md`](tests/live/README.md).
 
 ### Changed
 

@@ -1,7 +1,8 @@
 # `tests/live` — live regression harness
 
-A committed end-to-end harness that runs `lpcache` against a **real**
-`llama-server` and a **real** model on disk (CPU-only by default). It
+A committed end-to-end harness that runs `lpcache` against a **real fleet**
+of `llama-server` instances (4 by default) and a **real** model on disk
+(CPU-only by default). It
 complements the mock-backend suite (`tests/api/`, `tests/client.rs`),
 which needs neither, by exercising the real things mocks can't: real KV
 save/restore file names on disk, real llama-server filename validation,
@@ -15,20 +16,23 @@ This is the harness behind the recorded scale run in
 
 | File | Role |
 |---|---|
-| `start-server.sh` | start `llama-server` (CPU-only: `NGL=0`), wait for `/health` |
-| `start-proxy.sh` | start `lpcache` with the built-in plugin stack (`keyword`, `chain` wrapping a second keyword, `result_cache` with `cache_control`, `request_log`, `payload_log`, `dashboard`, `accounting` — `qwen_guard` runs in its own self-contained segment; see *Coverage* below) + caller identity (two **ephemeral** tenants; `IDENTITY=off` disables it — open access, the proxy default) + `COALESCE_REQUESTS=true`, wait for readiness |
+| `start-server.sh` | start the `llama-server` **fleet** (`SERVER_COUNT` instances, default 4, on consecutive ports `PORT`..`PORT+SERVER_COUNT-1`; CPU-only: `NGL=0`; one shared KV dir, identical geometry), wait for each `/health`, write `servers.env` |
+| `start-proxy.sh` | start `lpcache` fronting the fleet via its `BACKENDS` JSON (no `servers.env`: the single-`LLAMA_URL` fallback) with the built-in plugin stack (`keyword`, `chain` wrapping a second keyword, `result_cache` with `cache_control`, `request_log`, `payload_log`, `dashboard`, `accounting` — `qwen_guard` runs in its own self-contained segment; see *Coverage* below) + caller identity (two **ephemeral** tenants; `IDENTITY=off` disables it — open access, the proxy default) + `COALESCE_REQUESTS=true`, wait for readiness |
 | `regression.sh` | the 16 targeted behaviour-check groups covering all nine built-ins (see below) |
 | `guard_mock.py` | deterministic Qwen3Guard-style guard stand-in for `regression.sh`'s qwen_guard segment: marker-routed `Safety:` verdicts over a real `/v1/chat/completions` endpoint (stdlib only) |
 | `coalesce.py` | coalescing proof: slow leader + follower → same completion id, `coalesced_followers` +1 |
 | `loadtest.py` | parameterized threaded load test (stdlib only): throughput, latency percentiles, unique completion ids, per-tenant key distribution |
-| `stop.sh` | stop both processes via pidfiles (`--purge` also deletes the artifacts dir) |
+| `kv_loadtest.py` | KV-cache save/restore load test (stdlib only): four-phase concurrent workload — cold big saves, self-restore repeats (save-skip), prefix-candidate restores (save + similarity-save-skip) — gated on HTTP 200s, set-diff accounting of new KV/meta file names, dashboard counters and per-phase XLF restore fields |
+| `pd_test.sh` | PD-disaggregation live check: spawns a second real `llama-server` (decode role, shares the harness KV dir for the handoff) + three PD-configured proxies — disagg handoff (XLF `pd-mode`/`prefill-slot`/`kv-transfer-ms`, decode-pool routing, wire restore, SSE streaming), fused (legacy equivalence) and sticky (in-place) segments; reaps everything on exit |
+| `stop.sh` | stop `lpcache` + every fleet instance via pidfiles (`--purge` also deletes the artifacts dir) |
 
 `regression.sh` checks (16 groups — the script header documents each):
 identity 401-missing / 401-invalid / 200-valid (with `IDENTITY=off`
 instead: 200 for missing / invalid / valid keys, a no-key chat completion
 200, `/_control/identity/list` 503 and zero `tenant-*` dashboard
 attribution) ·
-dashboard reachable without a key + `/api/stats` counters · keyword
+dashboard reachable without a key + `/api/stats` counters + the backend
+fleet (every instance reported, none down) · keyword
 blocklist 400 (case-insensitive) + clean 200 · the `chain`-nested keyword
 400 · small request 200 with **no** KV/meta file · result_cache miss→hit
 (same completion id, hit ≥5× faster — the ratio assumes a real backend's
@@ -39,9 +43,32 @@ pin/unpin 200 round-trip on a real 64-hex meta key · pin key-validation
 negatives (traversal / short / uppercase → 400) · the XLF request log (4
 header lines + well-formed records) · the payload log (payload + paired
 headers; a malformed body captured as `-nokey`) · the accounting JSONL
-spool record · drain → fast 503 → resume → 200 · and the self-contained
+spool record · whole-fleet drain → fast 503 → resume → 200 · and the self-contained
 `qwen_guard` segment (Unsafe verdict 400, Safe 200, unparseable fails
 open 200).
+
+`kv_loadtest.py` is the **KV save/restore load test**: a four-phase
+concurrent workload against the real backend — cold big saves →
+self-restore repeats (`Cache-Control: no-cache` so the result cache can't
+serve them) → prefix-candidate restores with the save firing →
+prefix-candidate restores with the similarity-save-skip firing — gated
+on HTTP 200s, **set-diff accounting of new KV/meta file names**
+(META_MAX-prune safe), cumulative dashboard counters and per-phase XLF
+restore fields (`restored`, `restore-call`, `restore-candidate`,
+`lcp-ratio`, `save-sim`). It is the live end-to-end coverage of the
+`SKIP_SAVE_ON_SELF_RESTORE` and `SKIP_SAVE_SIMILARITY_TH` rules (two of
+the audit's future-extension candidates below).
+
+`pd_test.sh` is the **PD-disaggregation live check**: the harness fleet runs
+every backend as `role=both`, so it cannot exercise the prefill/decode
+split — the script spawns what PD needs
+— a second real `llama-server` (the decode-role backend, sharing the
+harness `KV_DIR` for the save/restore handoff) plus three PD-configured
+proxies — and checks the **disagg** handoff (XLF `pd-mode=pd`,
+`prefill-slot`, `kv-transfer-ms`, decode-pool routing, the decode's
+own-key wire restore, SSE streaming through the decode task), the
+**fused** legacy equivalence and the **sticky** in-place path, reaping
+everything on exit (EXIT trap).
 
 ## Coverage vs. the mock suite
 
@@ -89,11 +116,13 @@ Recorded counterparts (cargo suite) for each live check:
 | `coalesce.py` | the 8 `coalesce_*` E2E + 5 unit |
 | `loadtest.py` | no cargo counterpart (reports throughput/latency; the recorded scale run is PLUGINS.md §6.8) |
 
-Still mock-suite-only (they need multi-backend stacks or TCP-level fault
-injection, which a single real backend cannot provide): PD
-disaggregation, model-aware routing, failover/probe recovery,
-client-cancel aborts and the coalescing race edges — the full
-classification is in the audit below.
+Still mock-suite-only (they need heterogeneous model ids, faulty backends
+or TCP-level fault injection — the live fleet is homogeneous and healthy
+by construction): model-aware
+routing, failover/probe recovery, client-cancel aborts and the
+coalescing race edges — the full classification is in the audit below.
+(PD disaggregation moved out of this list: `pd_test.sh` spawns its own
+second backend + PD-configured proxies and covers it live.)
 
 ### Coverage audit vs. the catalog (2026-12-26)
 
@@ -144,6 +173,16 @@ asserted, not the resource-field values).
 The full 93-row classification — every test with its theme, status and
 reason — lives in the [07-api-e2e.md appendix](../test-cases/07-api-e2e.md#appendix-live-harness-coverage-audit-2026-12-26).
 
+**Follow-up (same day):** the `kv_loadtest.py` load test (see *Contents*
+above) now exercises the **self-restore / similarity-save skips** and
+**prune pressure** live end-to-end against the real backend (validated
+on a dirty artifacts dir at the `META_MAX` cap), and `pd_test.sh` closes
+the two **PD-disaggregation** E2E catalog cases live
+(`pd_disagg_prefills_then_decodes_with_kv_transfer`,
+`pd_fused_mode_matches_legacy_big_request`) plus the sticky in-place path
+and PD streaming — the audit table above remains the point-in-time
+snapshot for `regression.sh` alone.
+
 ## Quickstart
 
 ```sh
@@ -151,21 +190,27 @@ export MODEL=/path/to/Llama-3.2-1B-Instruct-Q8_0.gguf   # required
 export LLAMA_SERVER=/path/to/llama-server               # optional (default: $PATH)
 cargo build --release                                   # target/release/lpcache
 
-tests/live/start-server.sh        # backend  :8099 (CPU)
+tests/live/start-server.sh        # fleet    :8099-8102 (CPU, 4 instances; SERVER_COUNT to change)
 tests/live/start-proxy.sh         # proxy    :8085 (built-in plugin stack)
 
 tests/live/regression.sh
 python3 tests/live/coalesce.py
 python3 tests/live/loadtest.py --requests 500 --concurrency 4
+python3 tests/live/kv_loadtest.py
+tests/live/pd_test.sh                # PD disaggregation (needs MODEL; spawns its own decode backend + proxies)
 
 tests/live/stop.sh --purge        # teardown + delete artifacts
 ```
 
 ## Knobs (environment variables, defaults in parentheses)
 
-Backend: `MODEL` (required), `LLAMA_SERVER` (`llama-server`), `HOST`
-(127.0.0.1), `PORT` (8099), `NGL` (0 = CPU-only), `NP` (4), `CTX` (8192),
-`THREADS` (`nproc`), `API_KEY` (777), `EXTRA_ARGS` (—).
+Backend fleet: `MODEL` (required), `LLAMA_SERVER` (`llama-server`), `HOST`
+(127.0.0.1), `PORT` (8099 — base port; instances use consecutive ports),
+`SERVER_COUNT` (4), `NGL` (0 = CPU-only), `NP` (4), `CTX` (8192),
+`THREADS` (`nproc`), `API_KEY` (777), `EXTRA_ARGS` (—). `start-server.sh`
+writes `servers.env` (`LPCACHE_BACKEND_URLS`), which `start-proxy.sh` turns
+into the proxy's `BACKENDS` JSON; without it the proxy falls back to the
+single `LLAMA_URL` backend (a `SERVER_COUNT=1` stack still works).
 Proxy: `LPCACHE_PORT` (8085), `LLAMA_URL` (http://127.0.0.1:8099),
 `LLAMA_API_KEY` (777), `N_SLOTS` (4), `IDENTITY` (`on` — `off` starts the
 proxy with its default of no identity file: open access, presented keys
@@ -173,16 +218,20 @@ ignored), `LPCACHE_BIN` (`<repo>/target/release/lpcache`), `ARTIFACTS`
 (`tests/live/artifacts`),
 `META_DIR` / `KV_DIR` / `RC_DIR` / `PAYLOAD_DIR` / `SPOOL_DIR` / `REQLOG`
 (under `ARTIFACTS`). `KV_DIR`/`META_DIR` must be overridden **consistently
-across all scripts** when changed. `coalesce.py` / `loadtest.py` take
-`--url` and a repeatable `--key` (defaults: `LPCACHE_URL`, then
-`$ARTIFACTS/keys.env`); `regression.sh` takes `BASE` and sources the
-tenant keys from `$ARTIFACTS/keys.env`.
+across all scripts** when changed. `coalesce.py` / `loadtest.py` /
+`kv_loadtest.py` take `--url` and a repeatable `--key` (defaults:
+`LPCACHE_URL`, then `$ARTIFACTS/keys.env`); `regression.sh` takes `BASE`
+and sources the tenant keys from `$ARTIFACTS/keys.env`. `kv_loadtest.py`
+also takes phase-shaping flags (`--bases`, `--rounds`, `--concurrency`,
+`--words`, `--words-per-block`, `--lcp-th`, `--skip-save-th`) whose
+defaults mirror the proxy defaults (see its module docstring).
 
 ## Artifacts & key safety
 
 Everything run-local lands in `tests/live/artifacts/` — **gitignored**, on
 persistent disk (not tmpfs), so a reboot doesn't lose the evidence:
-`llama-server.log`, `lpcache.log`, pidfiles, `identities.json`
+`llama-server-<port>.log` (one per fleet instance), `servers.env`,
+`lpcache.log`, pidfiles, `identities.json`
 (identity-on runs only; **pre-hashed keys only**), `keys.env`
 (**raw keys — never commit**),
 `lpcache-request.log` (XLF), `lpcache-guard.log` (the qwen_guard
@@ -204,6 +253,11 @@ directory.
   **different base sentences** — same-base big prompts are ~99%
   block-similar and `SKIP_SAVE_SIMILARITY_TH` (0.85) would skip the
   second one's save.
+- The fleet shares one `KV_DIR` and identical `-np`/`-c` geometry: the slot
+  state file is geometry-dependent, so cross-backend KV restores are only
+  accepted between matching instances (`n_stream mismatch`, HTTP 400
+  otherwise) — `start-server.sh` starts every instance with the same knobs
+  for that reason.
 - The `qwen_guard` segment spawns `guard_mock.py` + a second (identity-free,
   plugin-minimal) proxy instance on free ports, waits for both to accept
   connections, and reaps them on exit (an EXIT trap covers early failure);
@@ -214,17 +268,37 @@ directory.
 - **Dry-running without a real server.** The harness can be exercised
   against the `mock_llama` example (`cargo build --example mock_llama`;
   then `mock_llama <port> <model-id> <kv-dir> [body-delay-ms]` with
-  `start-proxy.sh` pointed at it): `regression.sh` passes 41/42 (only
-  `result_cache_hit_much_faster` needs a real backend's generation time;
-  44/45 with `IDENTITY=off` — the identity section runs 6 checks instead
-  of 3, same single timing gate) and `coalesce.py` passes when the mock
-  has a body delay (e.g. `1500`) so the follower joins the leader's
-  in-flight window. `loadtest.py` runs mechanically, but its
-  unique-completion-id gate is real-backend-only (the mock returns a
-  fixed id).
+  `start-proxy.sh` pointed at it — its backend probe falls back to
+  `/v1/models`, which the mock serves; use an isolated `ARTIFACTS` so no
+  `servers.env` leaks the real fleet in): `regression.sh` passes 42/43
+  (only `result_cache_hit_much_faster` needs a real backend's generation
+  time; 45/46 with `IDENTITY=off` — the identity section runs 6 checks
+  instead of 3, same single timing gate; the fleet check passes via the
+  single-backend fallback: 1 mock backend, 0 down) and `coalesce.py`
+  passes when the mock has a body delay (e.g. `1500`) so the follower
+  joins the leader's in-flight window. `loadtest.py` runs mechanically,
+  but its unique-completion-id gate is real-backend-only (the mock
+  returns a fixed id).
 - `coalesce.py` needs a prompt above the big threshold (slow prefill on
   CPU) **and** a unique prompt per run — a stale `result_cache` entry
   would serve both requests and bypass coalescing (the cache is consulted
   before coalescing).
+- `kv_loadtest.py` mirrors the proxy's KV defaults in its flags
+  (`--words-per-block` 100, `--lcp-th` 0.1, `--skip-save-th` 0.85;
+  `--meta-max` is informational) — override them when the proxy runs
+  non-default values. `--words` must be a multiple of `--words-per-block`
+  above `BIG_THRESHOLD_WORDS` (the phase 3/4 save-skip arithmetic relies
+  on full blocks). Its save/skip gates are set-diff based (a freshly
+  saved key always adds a new file name; pruning only evicts the oldest),
+  so runs on a dirty artifacts dir — even at the `META_MAX` cap — stay
+  deterministic.
+- `pd_test.sh` spawns its own second `llama-server` (the decode-role
+  backend, `--slot-save-path` = the harness `KV_DIR` — the shared handoff
+  dir) plus three PD-configured proxies on free ports; everything is reaped
+  on exit (EXIT trap). The slot state file is **geometry-dependent**: the
+  decode backend must run the same `-np`/`-c` as the prefill backend or its
+  restore is rejected (`n_stream mismatch`, HTTP 400) — `DECODE_NP`
+  defaults to `PREFILL_NP` for that reason. Run against an idle stack (the
+  prefill backend's slots are shared with the main proxy).
 - Older `llama-server` builds may not know `--no-ui` (use
   `EXTRA_ARGS="--no-webui"` and drop the built-in flag if so).
