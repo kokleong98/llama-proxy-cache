@@ -330,7 +330,7 @@ transfer failure mode — strictly more robust. New `lpcache-reason` values:
 
 | Module | Change |
 |---|---|
-| `config.rs` | Per-backend `role` field (`prefill` \| `decode` \| `both`, default `both`) + validation (§5.1). New flags: `PD_DISAGGREGATION`, `PD_DECODE_MODE`, `PD_PREFILL_MAX_TOKENS`. |
+| `config/` | Per-backend `role` field (`prefill` \| `decode` \| `both`, default `both`) + validation (§5.1). New flags: `PD_DISAGGREGATION`, `PD_DECODE_MODE`, `PD_PREFILL_MAX_TOKENS`. |
 | `slot_manager.rs` | Add a task-kind dimension to `acquire(kind, …)` and to the tier logic; per-backend `role`; a `decode_on(same_slot) -> bool` check for the handoff decision. When reusing `P`, its `SlotGuard` permit is carried over (no release). `save_after` / restore path reused unchanged. |
 | `plugins/src/api.rs` (`LlamaBackend`) | Add `prefill_slot(slot, basename) -> PrefillOutcome` (strategy A: bounded chat + save; strategy B: native prefill). Keep `chat_*` as the decode call. |
 | `plugins/src/builtin/llama.rs` | Implement `prefill_slot` (strategy A by default). |

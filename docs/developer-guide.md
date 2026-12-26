@@ -36,7 +36,14 @@ llama-proxy-cache/
 │   │   ├── dashboard.rs    # the dashboard routes + live ProxyStatus capture
 │   │   ├── sse.rs          # SSE response builders, completion <-> SSE conversions
 │   │   └── respond.rs      # shared response helpers (JSON error, raw bytes, short16)
-│   ├── config.rs           # Config + Cli: env vars, CLI flags, defaults, precedence
+│   ├── config/             # Config + Cli: env vars, CLI flags, defaults, precedence
+│   │   ├── mod.rs          # docs, DEFAULT_* constants, re-exports
+│   │   ├── types.rs        # Config/Cli structs, policy enums, BackendConf
+│   │   ├── core.rs         # Config::new/with_*/validate_backends/accessors
+│   │   ├── env.rs          # from_env/from_env_map + typed env readers
+│   │   ├── cli.rs          # Cli::from_args/parse/usage/merged_env
+│   │   ├── specs.rs        # plugin_specs (legacy PREFILTER_*/REQUEST_LOG* synthesis)
+│   │   └── tests.rs        # the config unit tests (catalog: 01-configuration.md)
 │   ├── hashing/            # cache key, block hashes, LCP, meta files, pruning
 │   │   ├── mod.rs          # re-exports (the `hashing::` API is unchanged)
 │   │   ├── text.rs         # prefix, words, block hashes, LCP, similarity
@@ -290,7 +297,7 @@ file, and never leads or joins a coalesced group**.
 | Module | Owns |
 |---|---|
 | `app/` | The axum `Router` and handlers, split into focused modules: `chat.rs` (the OpenAI handlers + coalescing orchestration), `pipeline.rs` (the request pipeline + failover retry + PD handoff), `kv.rs` (the KV save/meta side effects + save-skip rules + prune), `logging.rs` (the `PipelineLog` / `PerfInner` cells, `PendingRequestLog` — writes the XLF record from `Drop` when the response body finishes — and the `request_log_middleware` / identity middleware), `controls.rs` (the `/_control/*` routes), `dashboard.rs` (the dashboard routes + the live-status capture), `sse.rs` / `respond.rs` (the response + SSE helpers); `mod.rs` owns `AppState` (the shared state, Python's `app.state`) and the route mounting. |
-| `config.rs` | `Config` (all resolved settings), `Cli` (arg parsing), env-var / CLI / default precedence, `validate_backends` (the all-or-nothing model-routing check), `plugin_specs` (synthesising legacy `PREFILTER_*`/`REQUEST_LOG*` into specs). |
+| `config/` | `Config` (all resolved settings), `Cli` (arg parsing), env-var / CLI / default precedence, `validate_backends` (the all-or-nothing model-routing check), `plugin_specs` (synthesising legacy `PREFILTER_*`/`REQUEST_LOG*` into specs) — split into `types` / `core` / `env` / `cli` / `specs` (+ `tests`), re-exported unchanged from `mod.rs`. |
 | `hashing/` | `raw_prefix`, `words_from_text`, `block_hashes_from_text`, the cache key, LCP (`find_best_restore_candidate_metas`), meta read/write/prune (`write_meta_meta`, `prune_meta`, `clean_corrupt_meta`), the `Meta` struct — split into `text` / `names` / `meta` / `candidates` (+ `tests`), re-exported unchanged from `mod.rs`. |
 | `slot_manager.rs` | The slot pool with per-slot locks; the routing policy (`key_affinity` default, `lru`); the per-backend circuit breaker (escalating cooldown, 1 s probe); `drain`/`resume`; `save_after` (with retries) and `restore_slot` orchestration; the per-slot `last_kv` belief; the PD task pools (`acquire_pd`: role- and `kv_cache`-filtered prefill/decode picks with per-pool fail-open); save/restore wire calls serialized per KV basename via `kv_file_lock`. |
 | `coalesce.rs` | `SingleFlight` — groups concurrent same-key requests into a `Flight`; the leader runs the pipeline and the followers share its `SharedOutcome`. |
@@ -358,14 +365,14 @@ and meaning, including the legacy `PREFILTER_*`/`REQUEST_LOG*` variables) is
 in [PARAMETERS.md](../PARAMETERS.md). The proxy also ships the summary as
 embedded help: `lpcache --help`.
 
-`config.rs` is where configuration lives. To **add a new parameter**, mirror
+`config/` is where configuration lives. To **add a new parameter**, mirror
 an existing one across these places:
 
 1. A field on `Config` (with its default) and on `Cli` (the flag).
-2. The env-var read in `Config::from_env_map` and the flag read in
+2. The env-var read in `Config::from_env_map` (`env.rs`) and the flag read in
    `Config::from_cli` (CLI > env > default).
 3. The `Cli::usage()` help text (so `lpcache --help` documents it).
-4. A unit test in `config.rs` (see `test-cases/01-configuration.md`) covering
+4. A unit test in `config/tests.rs` (see `test-cases/01-configuration.md`) covering
    the default, the env path, the CLI-override path, and an invalid value
    falling back to the default.
 5. [PARAMETERS.md](../PARAMETERS.md) (and the README config table if it is a

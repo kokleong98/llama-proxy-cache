@@ -831,7 +831,7 @@ name filter (e.g. `cargo test -p lpcache --test api restore`) or add
 
 Unit tests live in `#[cfg(test)]` modules next to the code they cover.
 
-- **Config & CLI** (`config.rs`, 47): defaults and env fallbacks
+- **Config & CLI** (`config/`, 49): defaults and env fallbacks
   (`META_DIR`, `META_MAX`, `SLOT_SAVE_PATH`, `API_KEY`, non-numeric values),
   `BACKENDS` JSON parsing (incl. per-backend `slot_save_path` / `kv_cache`
   / `model_id`, invalid-JSON fallback), the per-backend `model_id`
