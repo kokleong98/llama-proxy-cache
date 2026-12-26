@@ -141,6 +141,9 @@ XLF record live; its fields are not asserted), `request_log_writes_xlf_record`
 `accounting_records_kv_restore_and_resource_fields` (record shape
 asserted, not the resource-field values).
 
+The full 93-row classification — every test with its theme, status and
+reason — lives in the [07-api-e2e.md appendix](../test-cases/07-api-e2e.md#appendix-live-harness-coverage-audit-2026-12-26).
+
 ## Quickstart
 
 ```sh

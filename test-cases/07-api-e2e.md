@@ -161,3 +161,117 @@ into `cargo test` as shown above.
 | Accounting plugin (`ACCOUNTING_DIR`) | `accounting_spool_writes_jsonl_records`, `accounting_skips_operator_control_routes`, `accounting_records_kv_restore_and_resource_fields` |
 | Caller identity (`LPCACHE_IDENTITY_FILE`) | `identity_middleware_gates_requests_and_revokes_without_restart` |
 | Filesystem-safe filenames (path-style backend model ids) | `path_style_backend_model_id_yields_valid_kv_filenames` |
+
+## Appendix: live-harness coverage audit (2026-12-26)
+
+The [live regression harness](../tests/live/README.md) (`tests/live/`) is a
+targeted complement to this suite, not a superset. This appendix records the
+audit of every one of the 93 tests above against the harness's checks
+(`regression.sh` + `coalesce.py` + `loadtest.py`); the names were verified
+1:1 against `tests/api/*.rs` (exact set match).
+
+Statuses: **LIVE** — a live check asserts the same behaviour end-to-end ·
+**PARTIAL** — the harness exercises the area but not this test's specific
+assertion · **not impl** — implementable live (config-spec variants or
+pre-seeded state) but not implemented — future-extension candidates ·
+**mock-only** — structurally unavailable to a single healthy real backend
+(multi-backend topologies, faulty backends, TCP-level aborts, in-process
+introspection, HTML rendering).
+
+Summary: **17 LIVE · 6 PARTIAL · 36 not impl · 34 mock-only** (93).
+
+| Test | Theme | Status | Why |
+|---|---|---|---|
+| `models_endpoint_returns_configured_id` | chat | PARTIAL | live readiness probe hits /v1/models but does not assert the configured id list |
+| `model_defaults_to_configured_id_when_missing` | chat | not impl | implementable live (model-less request) but not implemented |
+| `nonstream_small_request_no_save_no_meta` | chat | **LIVE** | small_request_200 + no_kv_saved + no_meta_written |
+| `nonstream_big_request_saves_and_writes_meta` | chat | **LIVE** | big_request_200 + meta_written + kv_saved + filenames_sanitized |
+| `second_big_request_restores_saved_cache` | chat | mock-only | restore-call assertion is in-process; live result_cache short-circuits identical prompts |
+| `pd_disagg_prefills_then_decodes_with_kv_transfer` | chat | mock-only | needs two backends (PD pools) |
+| `pd_fused_mode_matches_legacy_big_request` | chat | mock-only | needs PD config + two backends |
+| `stream_request_passes_sse_and_saves_afterwards` | chat | **LIVE** | stream_request_200 + sse_passthrough + saved_kv |
+| `nonstream_client_cancel_aborts_upstream` | chat | mock-only | TCP-level abort + backend-side observation |
+| `stream_client_cancel_aborts_upstream_over_tcp` | chat | mock-only | TCP-level abort + backend-side observation |
+| `stream_provider_error_is_passed_through` | chat | mock-only | needs a faulty backend |
+| `nonstream_provider_error_becomes_500` | chat | mock-only | needs a faulty backend |
+| `nonstream_json_array_provider_returns_502` | chat | mock-only | needs a faulty backend |
+| `invalid_json_body_rejected` | chat | **LIVE** | payload_log_malformed_422 |
+| `small_requests_move_on_to_the_next_free_slot` | chat | mock-only | slot-routing internal |
+| `coalesce_concurrent_identical_requests_single_backend_call` | coalesce | **LIVE** | coalesce.py: same id + coalesced_followers +1 |
+| `coalesce_different_generation_params_still_merge` | coalesce | not impl | implementable live (variant requests) but not implemented |
+| `coalesce_mixed_stream_and_json_share_one_backend_call` | coalesce | not impl | implementable live but not implemented |
+| `coalesce_stream_groups_share_one_backend_stream` | coalesce | not impl | implementable live but not implemented |
+| `coalesce_flag_off_preserves_per_request_backend_calls` | coalesce | not impl | needs a COALESCE_REQUESTS=false proxy variant |
+| `coalesce_new_group_after_completion` | coalesce | not impl | implementable live but not implemented |
+| `coalesce_stream_queue_size_one_follower_receives_full_stream` | coalesce | not impl | needs a STREAM_QUEUE_SIZE=1 proxy variant |
+| `stream_queue_size_one_delivers_full_stream` | coalesce | not impl | needs a STREAM_QUEUE_SIZE=1 proxy variant |
+| `backend_drain_resume_keeps_in_flight_and_reroutes` | control | mock-only | needs a concurrent in-flight request + backend-side slot observation |
+| `control_endpoints_reject_bad_index_and_resume_is_idempotent` | control | not impl | trivially implementable live (404 probe) but not implemented |
+| `drain_all_backends_503s_fast_then_resume_recovers` | control | **LIVE** | all_backends_drained_503 + resume_200 + resumed_serves_200 |
+| `identity_middleware_gates_requests_and_revokes_without_restart` | control | PARTIAL | live asserts gating (on/off); revoke-without-restart not asserted |
+| `resume_of_down_backend_stays_out_until_the_probe_sees_it` | control | mock-only | needs a down backend + probe timing |
+| `dashboard_coalesced_scopes_track_group_records` | dashboard | mock-only | stats scope views need coalescing + scope query assertions |
+| `dashboard_counters_update_after_requests` | dashboard | **LIVE** | dashboard_stats_counters (total/ok/big/streamed >= 1) |
+| `dashboard_custom_path` | dashboard | not impl | needs a custom-path dashboard spec variant |
+| `dashboard_kv_cache_rows_carry_the_full_key_for_pin_control` | dashboard | mock-only | stats row payload not asserted live |
+| `dashboard_page_and_stats_reachable` | dashboard | **LIVE** | dashboard_page_200_no_key + stats JSON parsed |
+| `dashboard_page_charts_draw_bar_figures_and_baseline` | dashboard | mock-only | HTML chart rendering |
+| `dashboard_restores_report_the_api_call_duration` | dashboard | mock-only | stats payload field not asserted live |
+| `dashboard_routes_excluded_from_request_log_and_aggregates` | dashboard | mock-only | aggregate-exclusion not observable externally |
+| `dashboard_stats_since_scopes_the_range` | dashboard | not impl | implementable live (?since query) but not implemented |
+| `connection_failure_retries_on_other_backend` | failover | mock-only | needs a dead backend + a second backend |
+| `dead_backend_traffic_fails_over_to_live_backend` | failover | mock-only | needs a dead backend + a second backend |
+| `failing_backend_slots_do_not_pin_all_traffic` | failover | mock-only | needs failing slots |
+| `probe_recovers_cooled_down_backend` | failover | mock-only | needs a down backend + cooldown timing |
+| `key_affinity_avoids_redundant_restore` | kv | mock-only | restore wire-call counting is in-process |
+| `kv_cache_disabled_backend_never_saves_or_restores` | kv | mock-only | needs two backends with different kv_cache flags |
+| `kv_cache_disabled_backend_skips_stream_save` | kv | mock-only | needs two backends with different kv_cache flags |
+| `kv_restore_prefers_kv_enabled_backend` | kv | mock-only | needs two backends with different kv_cache flags |
+| `legacy_bare_meta_file_is_migrated_to_prefixed_name_on_next_save` | kv | not impl | needs a pre-seeded legacy meta file |
+| `prune_removes_oldest_meta_and_kv_files` | kv | not impl | needs META_MAX pressure + pre-seeded entries |
+| `restore_rejected_cleans_up_stale_meta` | kv | mock-only | needs a failing slot-save |
+| `restore_rejected_keeps_meta_when_save_dir_unvisible` | kv | mock-only | needs an unvisible save dir (remote backend) |
+| `restore_touches_lru_timestamp_so_prune_keeps_hot_entry` | kv | mock-only | LRU internals in-process |
+| `restore_works_after_prune_and_pruned_key_falls_back` | kv | not impl | needs META_MAX pressure + pre-seeded entries |
+| `startup_scan_removes_corrupt_meta_keeps_orphan_kv_by_default` | kv | not impl | needs pre-seeded corrupt meta / orphan KV |
+| `startup_scan_with_cleanup_flag_removes_orphan_kv` | kv | not impl | needs pre-seeded orphans + STARTUP_CLEANUP_KV variant |
+| `path_style_backend_model_id_yields_valid_kv_filenames` | kv_policy | PARTIAL | live asserts sanitized filenames for the plain model id; path-style variant not live |
+| `pin_endpoint_protects_entry_from_lru_prune` | kv_policy | not impl | needs META_MAX pressure + pre-seeded entries |
+| `pin_endpoint_rejects_malformed_body` | kv_policy | **LIVE** | meta_pin_traversal_400 + short + uppercase |
+| `pin_endpoint_rejects_non_hex_keys` | kv_policy | **LIVE** | same 3 negatives + the real-64-hex round-trip proves acceptance |
+| `self_restore_skips_the_kv_save_by_default` | kv_policy | not impl | implementable live (repeat big request + no-cache bypass) but not implemented |
+| `skipped_save_writes_no_meta_to_disk_or_store` | kv_policy | not impl | implementable live but not implemented |
+| `skip_save_similarity_th_equality_skips` | kv_policy | not impl | implementable live (same-base big request) but not asserted |
+| `skip_save_similarity_th_skips_high_similarity_extension` | kv_policy | not impl | implementable live but not asserted |
+| `skip_save_similarity_th_zero_keeps_always_save` | kv_policy | not impl | needs a SKIP_SAVE_SIMILARITY_TH=0 variant |
+| `warm_self_restore_heals_missing_meta` | kv_policy | not impl | implementable live (multi-step) but not implemented |
+| `warm_self_restore_skips_save_when_meta_exists` | kv_policy | not impl | implementable live (multi-step) but not implemented |
+| `multi_model_cache_isolated_per_model` | multi_model | mock-only | needs two backends with model ids |
+| `multi_model_lists_configured_ids` | multi_model | mock-only | needs two backends with model ids |
+| `multi_model_routes_by_request_model` | multi_model | mock-only | needs two backends with model ids |
+| `multi_model_unknown_model_is_404` | multi_model | mock-only | needs model-id backends |
+| `payload_log_writes_one_file_per_request` | payload_log | **LIVE** | payload_and_headers + malformed_422 + nokey_capture (equivalent or stronger) |
+| `custom_prefilter_adapter_accepts_and_rejects` | prefilter | mock-only | in-process custom adapter |
+| `prefilter_accepts_clean_request` | prefilter | **LIVE** | keyword_clean_200 |
+| `prefilter_inspects_content_part_arrays` | prefilter | not impl | implementable live (content-parts body) but not implemented |
+| `prefilter_is_case_insensitive_by_default` | prefilter | **LIVE** | keyword_blocked_400 uses uppercase vs the lowercase list |
+| `prefilter_rejects_before_coalescing` | prefilter | mock-only | coalescing-group ordering not externally observable |
+| `prefilter_rejects_big_request_without_save_or_meta` | prefilter | not impl | implementable live but not implemented |
+| `prefilter_rejects_keyword_request_before_backend` | prefilter | **LIVE** | keyword_blocked_400 (the 400 is the contract) |
+| `prefilter_rejects_stream_request_with_json_error` | prefilter | not impl | implementable live but not implemented |
+| `request_log_logs_failed_request_without_pipeline` | request_log | PARTIAL | the 422 produces an XLF record live; its fields are not asserted |
+| `request_log_records_restore_candidate_and_lcp_ratio` | request_log | not impl | XLF fields parseable live after a restore sequence; not asserted |
+| `request_log_rotates_and_bounds_keep` | request_log | not impl | needs max_bytes>0 rotation variant + many requests |
+| `request_log_stream_request_counts_delivered_bytes` | request_log | not impl | XLF field parseable live after a stream; not asserted |
+| `request_log_stream_writes_perf_fields` | request_log | not impl | XLF perf fields parseable live; not asserted |
+| `request_log_writes_xlf_record` | request_log | PARTIAL | request_log_xlf_wellformed asserts structure + record shape; per-field values not asserted |
+| `keyword_blocklist_rejects_before_result_cache_serves` | result_cache | mock-only | cache-vs-prefilter ordering not externally observable |
+| `result_cache_caches_streaming_result_and_serves_streaming_client` | result_cache | not impl | implementable live (cache_streaming spec) but not implemented |
+| `result_cache_expires_after_ttl` | result_cache | not impl | needs a short ttl_secs variant (300 s default too slow) |
+| `result_cache_no_cache_header_bypasses_the_cache` | result_cache | **LIVE** | result_cache_no_cache_bypass_200 + added_no_hit |
+| `result_cache_remove_after_serve_cleanup` | result_cache | not impl | needs cleanup=remove_after_serve spec variant |
+| `result_cache_serves_cached_result_without_backend` | result_cache | **LIVE** | result_cache_same_completion_id (miss then hit) |
+| `result_cache_stream_requests_bypass_cache` | result_cache | not impl | implementable live but not asserted |
+| `accounting_records_kv_restore_and_resource_fields` | accounting | PARTIAL | spool record shape asserted live; the resource-field values are not |
+| `accounting_skips_operator_control_routes` | accounting | not impl | implementable live (spool count vs control calls) but not asserted |
+| `accounting_spool_writes_jsonl_records` | accounting | **LIVE** | accounting_spool_file_written + spool_record |
