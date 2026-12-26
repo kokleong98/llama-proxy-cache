@@ -182,16 +182,14 @@ pub(super) async fn run_pipeline(
             return (with_pipeline_log(resp, pl), Some(o));
         }
     };
-    let mut g: GSlot = guard.slot;
-    tracing::info!("after_acquire g={g} restored={:?}", guard.restored);
     // Request log: whether the acquire actually loaded the KV cache
     // (`lpcache-restored`; re-tracked when a failover retry re-acquires).
-    let mut restored = guard
-        .restored
-        .as_ref()
-        .map(|o| matches!(o, RestoreOutcome::Restored));
-    let mut restore_call = restore_call_label(guard.restored, guard.restore_call);
-    let mut restore_ms = guard.restore_ms;
+    let mut dispatch = AttemptState::from_guard(&guard);
+    tracing::info!(
+        "after_acquire g={} restored={:?}",
+        dispatch.g,
+        guard.restored
+    );
     // The save-stage context: the request's cache identity + restore
     // context, shared by the non-streaming completion arms (the post-
     // response save stage runs once per completed request).
@@ -218,6 +216,7 @@ pub(super) async fn run_pipeline(
     // retries once on a slot of a *different* backend before the client
     // sees an error (deviation from Python, which returned the 500).
     for attempt in 0..2 {
+        let g = dispatch.g;
         let client = Arc::clone(&state.clients[g.be]);
         let out_body = build_out_body(body, client_model, is_big, g);
 
@@ -245,33 +244,27 @@ pub(super) async fn run_pipeline(
                     .await
                     {
                         Some(g2) => {
-                            g = g2.slot;
-                            restored = g2
-                                .restored
-                                .as_ref()
-                                .map(|o| matches!(o, RestoreOutcome::Restored));
-                            restore_call = restore_call_label(g2.restored, g2.restore_call);
-                            restore_ms = g2.restore_ms;
+                            dispatch.adopt(&g2);
                             touch_restored_meta(state, &g2, &restore_key, backend_model_id);
                             remove_stale_meta(state, &g2, &restore_key, backend_model_id);
                             guard = g2;
                             continue;
                         }
                         None => {
-                            pl = with_slot(pl, g, restored, restore_call, restore_ms);
-                            pl.reason = Some("backend_unreachable".into());
-                            let (resp, o) = err_outcome(500, format!("backend unreachable: {e}"));
-                            return (with_pipeline_log(resp, pl), Some(o));
+                            return fail(
+                                &pl,
+                                &dispatch,
+                                "backend_unreachable",
+                                500,
+                                format!("backend unreachable: {e}"),
+                            );
                         }
                     }
                 }
                 Err(e) => {
                     state.sm.mark_used(g);
                     state.sm.release(guard);
-                    pl = with_slot(pl, g, restored, restore_call, restore_ms);
-                    pl.reason = Some("backend_error".into());
-                    let (resp, o) = err_outcome(500, e.to_string());
-                    return (with_pipeline_log(resp, pl), Some(o));
+                    return fail(&pl, &dispatch, "backend_error", 500, e.to_string());
                 }
             };
             if sc.status != 200 {
@@ -294,7 +287,7 @@ pub(super) async fn run_pipeline(
                 let status =
                     StatusCode::from_u16(sc.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                 let val = json!({ "error": err_txt });
-                pl = with_slot(pl, g, restored, restore_call, restore_ms);
+                pl = dispatch.stamp_slot(&pl);
                 pl.reason = Some(format!("provider_http_{}", sc.status));
                 return (
                     with_pipeline_log((status, axum::Json(val.clone())).into_response(), pl),
@@ -383,7 +376,7 @@ pub(super) async fn run_pipeline(
                 futures::stream::unfold((rx, client_gone_tx), |(mut rx, gone_tx)| async move {
                     rx.recv().await.map(|item| (item, (rx, gone_tx)))
                 });
-            pl = with_slot(pl, g, restored, restore_call, restore_ms);
+            pl = dispatch.stamp_slot(&pl);
             return (
                 with_pipeline_log((headers, Body::from_stream(stream)).into_response(), pl),
                 None,
@@ -397,11 +390,13 @@ pub(super) async fn run_pipeline(
                     state.sm.mark_used(g);
                     state.sm.release(guard);
                     let body: String = body.chars().take(512).collect();
-                    pl = with_slot(pl, g, restored, restore_call, restore_ms);
-                    pl.reason = Some(format!("provider_http_{status}"));
-                    let (resp, o) =
-                        err_outcome(500, format!("provider returned HTTP {status}: {body}"));
-                    return (with_pipeline_log(resp, pl), Some(o));
+                    return fail(
+                        &pl,
+                        &dispatch,
+                        format!("provider_http_{status}"),
+                        500,
+                        format!("provider returned HTTP {status}: {body}"),
+                    );
                 }
                 Err(e) if matches!(e, BackendError::Other(_)) => {
                     match retry_after_failure(
@@ -417,61 +412,52 @@ pub(super) async fn run_pipeline(
                     .await
                     {
                         Some(g2) => {
-                            g = g2.slot;
-                            restored = g2
-                                .restored
-                                .as_ref()
-                                .map(|o| matches!(o, RestoreOutcome::Restored));
-                            restore_call = restore_call_label(g2.restored, g2.restore_call);
-                            restore_ms = g2.restore_ms;
+                            dispatch.adopt(&g2);
                             touch_restored_meta(state, &g2, &restore_key, backend_model_id);
                             remove_stale_meta(state, &g2, &restore_key, backend_model_id);
                             guard = g2;
                             continue;
                         }
                         None => {
-                            pl = with_slot(pl, g, restored, restore_call, restore_ms);
-                            pl.reason = Some("backend_unreachable".into());
-                            let (resp, o) = err_outcome(500, format!("backend unreachable: {e}"));
-                            return (with_pipeline_log(resp, pl), Some(o));
+                            return fail(
+                                &pl,
+                                &dispatch,
+                                "backend_unreachable",
+                                500,
+                                format!("backend unreachable: {e}"),
+                            );
                         }
                     }
                 }
                 Err(e) => {
                     state.sm.mark_used(g);
                     state.sm.release(guard);
-                    pl = with_slot(pl, g, restored, restore_call, restore_ms);
-                    pl.reason = Some("backend_error".into());
-                    let (resp, o) = err_outcome(500, e.to_string());
-                    return (with_pipeline_log(resp, pl), Some(o));
+                    return fail(&pl, &dispatch, "backend_error", 500, e.to_string());
                 }
                 Ok(JsonChat::NonObject) => {
                     state.sm.report_success(g);
                     state.sm.mark_used(g);
                     state.sm.release(guard);
-                    pl = with_slot(pl, g, restored, restore_call, restore_ms);
-                    pl.reason = Some("provider_non_object".into());
-                    let (resp, o) = err_outcome(502, "provider non-JSON body");
-                    return (with_pipeline_log(resp, pl), Some(o));
+                    return fail(
+                        &pl,
+                        &dispatch,
+                        "provider_non_object",
+                        502,
+                        "provider non-JSON body",
+                    );
                 }
                 Ok(JsonChat::NonJson { message, raw }) => {
                     // provider answered 200 with a non-JSON / broken body (the
                     // backend is reachable). In the Python app the returned error
                     // dict is still a dict, so big requests run the same save +
                     // write-meta path before the 200.
-                    let dispatch = AttemptState {
-                        g,
-                        restored,
-                        restore_call,
-                        restore_ms,
-                    };
                     if let Err(failed) =
                         finish_json_request(state, guard, &pl, &dispatch, &save_ctx, t0).await
                     {
                         return *failed;
                     }
                     let val = json!({ "object": "error", "message": message, "raw": raw });
-                    pl = with_slot(pl, g, restored, restore_call, restore_ms);
+                    pl = dispatch.stamp_slot(&pl);
                     return (
                         with_pipeline_log(
                             (StatusCode::OK, axum::Json(val.clone())).into_response(),
@@ -481,12 +467,6 @@ pub(super) async fn run_pipeline(
                     );
                 }
                 Ok(JsonChat::Object(out)) => {
-                    let dispatch = AttemptState {
-                        g,
-                        restored,
-                        restore_call,
-                        restore_ms,
-                    };
                     if let Err(failed) =
                         finish_json_request(state, guard, &pl, &dispatch, &save_ctx, t0).await
                     {
@@ -502,7 +482,7 @@ pub(super) async fn run_pipeline(
                     {
                         tracing::warn!("result_cache_store_fail key={}: {e}", short16(key));
                     }
-                    pl = with_slot(pl, g, restored, restore_call, restore_ms);
+                    pl = dispatch.stamp_slot(&pl);
                     // Request log: the backend's `usage`/`timings` from the
                     // completion (llama.cpp includes them in the response).
                     if let Some(perf) = &pl.perf {
@@ -530,6 +510,56 @@ struct AttemptState {
     restored: Option<bool>,
     restore_call: Option<&'static str>,
     restore_ms: Option<f64>,
+}
+
+impl AttemptState {
+    /// The dispatch state of the slot `guard` holds (the request-log
+    /// restore fields it carries).
+    fn from_guard(guard: &SlotGuard) -> Self {
+        Self {
+            g: guard.slot,
+            restored: guard
+                .restored
+                .as_ref()
+                .map(|o| matches!(o, RestoreOutcome::Restored)),
+            restore_call: restore_call_label(guard.restored, guard.restore_call),
+            restore_ms: guard.restore_ms,
+        }
+    }
+
+    /// Re-track after a failover retry re-acquired on `g2`.
+    fn adopt(&mut self, g2: &SlotGuard) {
+        *self = Self::from_guard(g2);
+    }
+
+    /// A copy of the pipeline log `pl` stamped with this attempt's slot
+    /// fields.
+    fn stamp_slot(&self, pl: &PipelineLog) -> PipelineLog {
+        with_slot(
+            pl.clone(),
+            self.g,
+            self.restored,
+            self.restore_call,
+            self.restore_ms,
+        )
+    }
+}
+
+/// Failure exit shared by the dispatch arms: stamp the slot fields and
+/// the reason into a copy of the pipeline log, build the error response
+/// (plus the coalescing outcome) and hand both back for the early
+/// return.
+fn fail(
+    pl: &PipelineLog,
+    dispatch: &AttemptState,
+    reason: impl std::fmt::Display,
+    status: u16,
+    msg: impl std::fmt::Display,
+) -> (Response, Option<SharedOutcome>) {
+    let mut pl = dispatch.stamp_slot(pl);
+    pl.reason = Some(reason.to_string());
+    let (resp, o) = err_outcome(status, msg);
+    (with_pipeline_log(resp, pl), Some(o))
 }
 
 /// The request's cache identity + restore context the post-response
@@ -625,13 +655,7 @@ async fn finish_json_request(
                 Err(b) => {
                     let (resp, o) = *b;
                     state.sm.release(guard);
-                    let mut failed_pl = with_slot(
-                        pl.clone(),
-                        g,
-                        attempt.restored,
-                        attempt.restore_call,
-                        attempt.restore_ms,
-                    );
+                    let mut failed_pl = attempt.stamp_slot(pl);
                     failed_pl.reason = Some("save_failed".into());
                     return Err(Box::new((with_pipeline_log(resp, failed_pl), Some(o))));
                 }
