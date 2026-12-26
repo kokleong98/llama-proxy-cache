@@ -166,9 +166,11 @@ For live end-to-end runs against a **real** `llama-server` + model
 (CPU-only by default), use the committed harness in
 [`tests/live/`](../tests/live/README.md): `start-server.sh` /
 `start-proxy.sh` bring the stack up, `regression.sh`, `coalesce.py` and
-`loadtest.py` verify identity, the keyword prefilter, the result cache, KV-save
-filename sanitization, pin/unpin, coalescing and throughput, and
-`stop.sh --purge` tears it down. A recorded scale run:
+`loadtest.py` verify identity, the prefilter chain, result-cache
+hit/bypass, KV-save filename sanitization, streaming saves, pin/unpin,
+the request-log/payload-log/accounting artifacts, dashboard counters,
+drain/resume, the `qwen_guard` verdict path, coalescing and throughput,
+and `stop.sh --purge` tears it down. A recorded scale run:
 [PLUGINS.md §6.8](../PLUGINS.md#68-scale-run-on-cpu-lpcache-0150).
 
 ### 2.6 Smoke-test a running proxy

@@ -16,22 +16,32 @@ This is the harness behind the recorded scale run in
 | File | Role |
 |---|---|
 | `start-server.sh` | start `llama-server` (CPU-only: `NGL=0`), wait for `/health` |
-| `start-proxy.sh` | start `lpcache` with the built-in plugin stack (`keyword`, `result_cache`, `request_log`, `payload_log`, `dashboard`, `accounting` — see *Coverage* below for the three built-ins it does not load) + caller identity (two **ephemeral** tenants; `IDENTITY=off` disables it — open access, the proxy default) + `COALESCE_REQUESTS=true`, wait for readiness |
-| `regression.sh` | targeted behaviour checks (see below) |
+| `start-proxy.sh` | start `lpcache` with the built-in plugin stack (`keyword`, `chain` wrapping a second keyword, `result_cache` with `cache_control`, `request_log`, `payload_log`, `dashboard`, `accounting` — `qwen_guard` runs in its own self-contained segment; see *Coverage* below) + caller identity (two **ephemeral** tenants; `IDENTITY=off` disables it — open access, the proxy default) + `COALESCE_REQUESTS=true`, wait for readiness |
+| `regression.sh` | the 16 targeted behaviour-check groups covering all nine built-ins (see below) |
+| `guard_mock.py` | deterministic Qwen3Guard-style guard stand-in for `regression.sh`'s qwen_guard segment: marker-routed `Safety:` verdicts over a real `/v1/chat/completions` endpoint (stdlib only) |
 | `coalesce.py` | coalescing proof: slow leader + follower → same completion id, `coalesced_followers` +1 |
 | `loadtest.py` | parameterized threaded load test (stdlib only): throughput, latency percentiles, unique completion ids, per-tenant key distribution |
 | `stop.sh` | stop both processes via pidfiles (`--purge` also deletes the artifacts dir) |
 
-`regression.sh` checks: identity 401-missing / 401-invalid / 200-valid (with
-`IDENTITY=off` instead: 200 for missing / invalid / valid keys, a no-key chat
-completion 200, `/_control/identity/list` 503 and zero `tenant-*` dashboard
+`regression.sh` checks (16 groups — the script header documents each):
+identity 401-missing / 401-invalid / 200-valid (with `IDENTITY=off`
+instead: 200 for missing / invalid / valid keys, a no-key chat completion
+200, `/_control/identity/list` 503 and zero `tenant-*` dashboard
 attribution) ·
-dashboard reachable without a key · keyword blocklist 400 (case-insensitive)
-+ clean 200 · result_cache miss→hit (same completion id, hit ≥5× faster) ·
-big request (>500 words) 200 with KV + meta files written and **every**
-filename matching `[A-Za-z0-9._-]` · pin/unpin 200 round-trip on a real
-64-hex meta key · pin key-validation negatives (traversal / short /
-uppercase → 400).
+dashboard reachable without a key + `/api/stats` counters · keyword
+blocklist 400 (case-insensitive) + clean 200 · the `chain`-nested keyword
+400 · small request 200 with **no** KV/meta file · result_cache miss→hit
+(same completion id, hit ≥5× faster — the ratio assumes a real backend's
+generation time) + `Cache-Control: no-cache` bypass · big request (>500
+words) 200 with KV + meta files written and **every** filename matching
+`[A-Za-z0-9._-]` · streaming SSE passthrough + the post-stream KV save ·
+pin/unpin 200 round-trip on a real 64-hex meta key · pin key-validation
+negatives (traversal / short / uppercase → 400) · the XLF request log (4
+header lines + well-formed records) · the payload log (payload + paired
+headers; a malformed body captured as `-nokey`) · the accounting JSONL
+spool record · drain → fast 503 → resume → 200 · and the self-contained
+`qwen_guard` segment (Unsafe verdict 400, Safe 200, unparseable fails
+open 200).
 
 ## Coverage vs. the mock suite
 
@@ -41,23 +51,48 @@ The live harness is a **targeted** complement, not a superset: the
 and all nine built-in plugins against `MockLlama`, and `regression.sh` +
 the Python tools re-verify end-to-end the subset only a real server and
 real disk can exercise (real KV file names + llama-server filename
-validation, a disk-backed result cache, real multi-request throughput):
+validation, a disk-backed result cache, real multi-request throughput).
 
-- **Asserted live:** identity gating (on and off), dashboard reachability +
-  tenant attribution, the `keyword` prefilter, `result_cache` miss→hit, KV
-  save + meta write with filesystem-safe filenames, pin/unpin + pin-key
-  validation, request coalescing (`coalesce.py`), and multi-request
-  throughput/latency (`loadtest.py`). The `llama` backend client is
-  exercised by every check — `main.rs` always builds the backend clients
-  through it (from `BACKENDS` or the `LLAMA_URL` fallback), even though no
-  explicit `llama` spec is in `PLUGINS`.
-- **Enabled but not asserted:** `request_log`, `payload_log` and
-  `accounting` run in the stack and write their artifacts under
-  `$ARTIFACTS` during a run (`lpcache-request.log`, `payloads/`, `spool/`),
-  but `regression.sh` does not check them — inspect them by hand after a run.
-- **Not in the live stack:** `qwen_guard` (needs a second guard
-  `llama-server`) and `chain` (nested prefilter specs) — both are covered
-  by plugin unit tests in the mock suite.
+**All nine built-in plugins are exercised by the harness:**
+
+- **In the main stack** (`start-proxy.sh`): `keyword`, `chain` (wrapping a
+  second keyword), `result_cache` (with `cache_control`), `request_log`,
+  `payload_log`, `dashboard`, `accounting` — `regression.sh` asserts their
+  behaviour *and* their on-disk artifacts (XLF records, payload + headers
+  files incl. the `-nokey` capture, the JSONL spool, the dashboard
+  counters).
+- **Self-contained segment**: `qwen_guard` runs against `guard_mock.py`, a
+  deterministic verdict stand-in (a real Qwen3Guard-Gen model is not an
+  input to the harness) — the plugin, its guard HTTP call, the verdict
+  parsing and the 400-reject / fail-open paths are the real ones.
+- **Implicit everywhere**: the `llama` backend client — `main.rs` always
+  builds the backend clients through it (from `BACKENDS` or the
+  `LLAMA_URL` fallback), even though no explicit `llama` spec is in
+  `PLUGINS`.
+
+Recorded counterparts (cargo suite) for each live check:
+
+| Live check(s) | Catalogued counterparts |
+|---|---|
+| `identity_*` | `identity_middleware_gates_requests_and_revokes_without_restart` (E2E) + 7 `identity` unit |
+| `dashboard_*` | the 9 `dashboard_*` E2E + 25 `dashboard` unit |
+| `keyword_*`, `chain_*` | the 8 `prefilter_*` E2E + 11 `keyword` + 3 `chain` unit |
+| `small_request_*`, `big_request_*` | `nonstream_small_request_no_save_no_meta`, `nonstream_big_request_saves_and_writes_meta`, `path_style_backend_model_id_yields_valid_kv_filenames` (E2E) |
+| `result_cache_*` | the 7 `result_cache_*` E2E + 23 unit |
+| `stream_*` | `stream_request_passes_sse_and_saves_afterwards` (E2E) |
+| `meta_pin_*` | `pin_endpoint_protects_entry_from_lru_prune`, `pin_endpoint_rejects_malformed_body`, `pin_endpoint_rejects_non_hex_keys` (E2E) + pin unit |
+| `request_log_*` | the 6 `request_log_*` E2E + 14 unit |
+| `payload_log_*` | `payload_log_writes_one_file_per_request` (E2E) + 9 unit |
+| `accounting_*` | the 3 `accounting_*` E2E + 8 unit |
+| `backend_drain_*`, `all_backends_drained_503`, `resumed_*` | `drain_all_backends_503s_fast_then_resume_recovers`, `backend_drain_resume_keeps_in_flight_and_reroutes`, `control_endpoints_reject_bad_index_and_resume_is_idempotent` (E2E) |
+| `qwen_guard_*` | 17 `qwen_guard` unit (catalog suite 12) — the live segment is its first end-to-end coverage |
+| `coalesce.py` | the 8 `coalesce_*` E2E + 5 unit |
+| `loadtest.py` | no cargo counterpart (reports throughput/latency; the recorded scale run is PLUGINS.md §6.8) |
+
+Still mock-suite-only (they need multi-backend stacks or TCP-level fault
+injection, which a single real backend cannot provide): PD
+disaggregation, model-aware routing, failover/probe recovery,
+client-cancel aborts and the coalescing race edges.
 
 ## Quickstart
 
@@ -67,7 +102,7 @@ export LLAMA_SERVER=/path/to/llama-server               # optional (default: $PA
 cargo build --release                                   # target/release/lpcache
 
 tests/live/start-server.sh        # backend  :8099 (CPU)
-tests/live/start-proxy.sh         # proxy    :8085 (full plugin stack)
+tests/live/start-proxy.sh         # proxy    :8085 (built-in plugin stack)
 
 tests/live/regression.sh
 python3 tests/live/coalesce.py
@@ -100,9 +135,11 @@ persistent disk (not tmpfs), so a reboot doesn't lose the evidence:
 `llama-server.log`, `lpcache.log`, pidfiles, `identities.json`
 (identity-on runs only; **pre-hashed keys only**), `keys.env`
 (**raw keys — never commit**),
-`lpcache-request.log` (XLF), `rc/`, `payloads/`, `spool/`, `meta/`,
-`kvcache/`. Tenant keys are regenerated fresh on every `start-proxy.sh`
-run. `stop.sh --purge` deletes the whole directory.
+`lpcache-request.log` (XLF), `lpcache-guard.log` (the qwen_guard
+segment's second proxy), `rc/`, `payloads/`, `spool/`, `meta/`,
+`kvcache/`, `guard-meta/`, `guard-kv/`. Tenant keys are regenerated fresh
+on every `start-proxy.sh` run. `stop.sh --purge` deletes the whole
+directory.
 
 ## Notes
 
@@ -110,9 +147,20 @@ run. `stop.sh --purge` deletes the whole directory.
   localhost/trusted networks; with the default `IDENTITY=on` the identity
   middleware gates every non-operator route (`IDENTITY=off` leaves the
   proxy open, matching a deployment without `LPCACHE_IDENTITY_FILE`).
-- The big-request check writes one ~60 MB KV file per run (Q8_0, 4 slots);
-  short load-test prompts deliberately stay under `BIG_THRESHOLD_WORDS`
-  (500) so a 500-request run doesn't trigger a multi-GB KV I/O storm.
+- The two big-request checks (non-streaming + streaming) write one ~60 MB
+  KV file each per run (Q8_0, 4 slots); short load-test prompts
+  deliberately stay under `BIG_THRESHOLD_WORDS` (500) so a 500-request run
+  doesn't trigger a multi-GB KV I/O storm. The two big prompts use
+  **different base sentences** — same-base big prompts are ~99%
+  block-similar and `SKIP_SAVE_SIMILARITY_TH` (0.85) would skip the
+  second one's save.
+- The `qwen_guard` segment spawns `guard_mock.py` + a second (identity-free,
+  plugin-minimal) proxy instance on free ports, waits for both to accept
+  connections, and reaps them on exit (an EXIT trap covers early failure);
+  its log is `lpcache-guard.log`.
+- `result_cache_hit_much_faster`'s 5× ratio needs a real backend's
+  generation time — against an instant stand-in backend only the
+  same-completion-id assertion is meaningful.
 - `coalesce.py` needs a prompt above the big threshold (slow prefill on
   CPU) **and** a unique prompt per run — a stale `result_cache` entry
   would serve both requests and bypass coalescing (the cache is consulted

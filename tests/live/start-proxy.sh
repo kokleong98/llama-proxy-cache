@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Start lpcache in front of the harness llama-server with the full built-in
-# plugin stack (keyword, result_cache, request_log, payload_log, dashboard,
-# accounting) + request coalescing (COALESCE_REQUESTS defaults to false — the
-# harness needs it on) + caller identity (two ephemeral tenants) unless
-# IDENTITY=off — the proxy default is identity disabled (open access).
+# Start lpcache in front of the harness llama-server with the built-in
+# plugin stack (keyword, chain wrapping a second keyword, result_cache with
+# cache_control, request_log, payload_log, dashboard, accounting) + request
+# coalescing (COALESCE_REQUESTS defaults to false — the harness needs it on)
+# + caller identity (two ephemeral tenants) unless IDENTITY=off — the proxy
+# default is identity disabled (open access).
+# The qwen_guard plugin is exercised by regression.sh's self-contained
+# segment (guard_mock.py + a second proxy instance), not by this stack.
 #
 # Tenant API keys are generated fresh per run: the RAW keys are written only
 # to $ARTIFACTS/keys.env (gitignored artifacts dir — never commit it); the
@@ -90,11 +93,18 @@ export LPCACHE_PORT="$LPCACHE_PORT"
 export LPCACHE_META_DIR="$META_DIR"
 export LPCACHE_KV_DIR="$KV_DIR"
 export LPCACHE_IDENTITY_ENABLED="$IDENTITY"
+# Reused by regression.sh: the backend the proxy fronts (the qwen_guard
+# segment's second proxy instance talks to it directly) and the proxy
+# binary itself.
+export LPCACHE_BACKEND_URL="$LLAMA_URL"
+export LPCACHE_BACKEND_KEY="$LLAMA_API_KEY"
+export LPCACHE_BIN="$LPCACHE_BIN"
 EOF
 
 PLUGINS="[
   {\"name\":\"keyword\",\"params\":{\"keywords\":[\"forbidden\",\"secretpass\"],\"case_insensitive\":true}},
-  {\"name\":\"result_cache\",\"params\":{\"dir\":\"$RC_DIR\",\"ttl_secs\":300}},
+  {\"name\":\"chain\",\"params\":{\"filters\":[{\"name\":\"keyword\",\"params\":{\"keywords\":[\"chainblocked\"],\"case_insensitive\":true}}]}},
+  {\"name\":\"result_cache\",\"params\":{\"dir\":\"$RC_DIR\",\"ttl_secs\":300,\"cache_control\":true}},
   {\"name\":\"request_log\",\"params\":{\"path\":\"$REQLOG\",\"max_bytes\":0}},
   {\"name\":\"payload_log\",\"params\":{\"dir\":\"$PAYLOAD_DIR\"}},
   {\"name\":\"dashboard\",\"params\":{\"path\":\"/dashboard\",\"refresh_ms\":1000}},
