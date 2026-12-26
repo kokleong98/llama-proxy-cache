@@ -462,6 +462,9 @@ check_eq resumed_backend_serves_200 200 "$s"
 if [ -x "$PROXY_BIN" ]; then
     GUARD_PORT="$(free_port)"
     QPROXY_PORT="$(free_port)"
+    # lpcache creates META_DIR at startup but not SLOT_SAVE_PATH — make both
+    # artifact dirs up front (the proxy warns about a missing save path).
+    mkdir -p "$ARTIFACTS/guard-meta" "$ARTIFACTS/guard-kv"
     python3 "$LIVE_DIR/guard_mock.py" --host 127.0.0.1 --port "$GUARD_PORT" &
     GUARD_MOCK_PID=$!
     # Wait for the guard stand-in to accept connections before the second

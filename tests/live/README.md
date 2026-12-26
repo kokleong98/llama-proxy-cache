@@ -215,11 +215,13 @@ directory.
   against the `mock_llama` example (`cargo build --example mock_llama`;
   then `mock_llama <port> <model-id> <kv-dir> [body-delay-ms]` with
   `start-proxy.sh` pointed at it): `regression.sh` passes 41/42 (only
-  `result_cache_hit_much_faster` needs a real backend's generation time)
-  and `coalesce.py` passes when the mock has a body delay (e.g. `1500`)
-  so the follower joins the leader's in-flight window. `loadtest.py`
-  runs mechanically, but its unique-completion-id gate is
-  real-backend-only (the mock returns a fixed id).
+  `result_cache_hit_much_faster` needs a real backend's generation time;
+  44/45 with `IDENTITY=off` — the identity section runs 6 checks instead
+  of 3, same single timing gate) and `coalesce.py` passes when the mock
+  has a body delay (e.g. `1500`) so the follower joins the leader's
+  in-flight window. `loadtest.py` runs mechanically, but its
+  unique-completion-id gate is real-backend-only (the mock returns a
+  fixed id).
 - `coalesce.py` needs a prompt above the big threshold (slow prefill on
   CPU) **and** a unique prompt per run — a stale `result_cache` entry
   would serve both requests and bypass coalescing (the cache is consulted
