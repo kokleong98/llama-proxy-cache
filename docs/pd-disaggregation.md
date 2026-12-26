@@ -336,7 +336,7 @@ transfer failure mode — strictly more robust. New `lpcache-reason` values:
 | `plugins/src/builtin/llama.rs` | Implement `prefill_slot` (strategy A by default). |
 | `app.rs` | Split steps ⑦–⑩ into a **prefill task** and a **decode task** orchestrated around the KV handoff + handoff decision; the SSE streaming reader belongs to the decode task only. |
 | `coalesce.rs` | Unchanged for prefill; decode followers still follow the leader's SSE pump. |
-| `meta_store.rs` / `hashing.rs` | Reused for the KV key; the prefill task writes the meta on save. |
+| `meta_store.rs` / `hashing/` | Reused for the KV key; the prefill task writes the meta on save. |
 
 > **Implementation note:** the landed version keeps the `LlamaBackend`
 > trait untouched — the prefill task is orchestrated in `app.rs`

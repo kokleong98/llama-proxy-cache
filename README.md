@@ -845,7 +845,7 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
   invalid → default with a warning) and `PLUGINS` / legacy
   `PREFILTER_*` / `REQUEST_LOG*` / `REQUEST_PAYLOAD_DIR` /
   `ACCOUNTING_DIR` spec synthesis and precedence.
-- **Hashing & meta files** (`hashing.rs`, 33): raw-prefix construction
+- **Hashing & meta files** (`hashing/`, 34): raw-prefix construction
   (join/strip, empty/missing, non-string content), word tokenization, block
   hashing, LCP ratio, block similarity (`block_similarity`), SHA256 known
   vectors, meta-file round-trip and scanning

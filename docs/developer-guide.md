@@ -37,7 +37,13 @@ llama-proxy-cache/
 │   │   ├── sse.rs          # SSE response builders, completion <-> SSE conversions
 │   │   └── respond.rs      # shared response helpers (JSON error, raw bytes, short16)
 │   ├── config.rs           # Config + Cli: env vars, CLI flags, defaults, precedence
-│   ├── hashing.rs          # cache key, block hashes, LCP, meta files, pruning
+│   ├── hashing/            # cache key, block hashes, LCP, meta files, pruning
+│   │   ├── mod.rs          # re-exports (the `hashing::` API is unchanged)
+│   │   ├── text.rs         # prefix, words, block hashes, LCP, similarity
+│   │   ├── names.rs        # KV/meta basenames, sanitization, locate, remove
+│   │   ├── meta.rs         # Meta + meta-file lifecycle (write/prune/pin/clean)
+│   │   ├── candidates.rs   # restore-candidate selection
+│   │   └── tests.rs        # the hashing unit tests (catalog: 03-hashing.md)
 │   ├── slot_manager.rs     # slot pool, routing policy, circuit breaker, drain, save
 │   ├── coalesce.rs         # single-flight coalescing of concurrent same-key requests
 │   ├── meta_store.rs       # in-memory write-through mirror of META_DIR
@@ -266,10 +272,10 @@ client ─▶ request-log + dashboard middleware         (app/logging.rs: reques
        ─▶ (PD) prefill task when PD_DISAGGREGATION  (app/pipeline.rs: run_pd_prefill)
              bounded chat + KV save on a role-pool slot; any failure
              degrades to the fused path (lpcache-pd-mode=fallback)
-       ─▶ KV restore (hashing.rs: LCP candidate)     big requests only
+       ─▶ KV restore (hashing/: LCP candidate)       big requests only
        ─▶ (2) LlamaBackend chat (stream or JSON)
        ─▶ (3) ResultStore.store(model_id, key, 200, body)
-       ─▶ KV save + meta write (hashing.rs + meta_store.rs)  big requests
+       ─▶ KV save + meta write (hashing/ + meta_store.rs)    big requests
        ─▶ response
        ─▶ (4) RequestLogger.log(record) + Dashboard.record(record)
 ```
@@ -285,7 +291,7 @@ file, and never leads or joins a coalesced group**.
 |---|---|
 | `app/` | The axum `Router` and handlers, split into focused modules: `chat.rs` (the OpenAI handlers + coalescing orchestration), `pipeline.rs` (the request pipeline + failover retry + PD handoff), `kv.rs` (the KV save/meta side effects + save-skip rules + prune), `logging.rs` (the `PipelineLog` / `PerfInner` cells, `PendingRequestLog` — writes the XLF record from `Drop` when the response body finishes — and the `request_log_middleware` / identity middleware), `controls.rs` (the `/_control/*` routes), `dashboard.rs` (the dashboard routes + the live-status capture), `sse.rs` / `respond.rs` (the response + SSE helpers); `mod.rs` owns `AppState` (the shared state, Python's `app.state`) and the route mounting. |
 | `config.rs` | `Config` (all resolved settings), `Cli` (arg parsing), env-var / CLI / default precedence, `validate_backends` (the all-or-nothing model-routing check), `plugin_specs` (synthesising legacy `PREFILTER_*`/`REQUEST_LOG*` into specs). |
-| `hashing.rs` | `raw_prefix`, `words_from_text`, `block_hashes_from_text`, the cache key, LCP (`find_best_restore_candidate_metas`), meta read/write/prune (`write_meta_meta`, `prune_meta`, `clean_corrupt_meta`), the `Meta` struct. |
+| `hashing/` | `raw_prefix`, `words_from_text`, `block_hashes_from_text`, the cache key, LCP (`find_best_restore_candidate_metas`), meta read/write/prune (`write_meta_meta`, `prune_meta`, `clean_corrupt_meta`), the `Meta` struct — split into `text` / `names` / `meta` / `candidates` (+ `tests`), re-exported unchanged from `mod.rs`. |
 | `slot_manager.rs` | The slot pool with per-slot locks; the routing policy (`key_affinity` default, `lru`); the per-backend circuit breaker (escalating cooldown, 1 s probe); `drain`/`resume`; `save_after` (with retries) and `restore_slot` orchestration; the per-slot `last_kv` belief; the PD task pools (`acquire_pd`: role- and `kv_cache`-filtered prefill/decode picks with per-pool fail-open); save/restore wire calls serialized per KV basename via `kv_file_lock`. |
 | `coalesce.rs` | `SingleFlight` — groups concurrent same-key requests into a `Flight`; the leader runs the pipeline and the followers share its `SharedOutcome`. |
 | `meta_store.rs` | `MetaStore` — the in-memory write-through mirror of `META_DIR`; restore-candidate selection reads it; `live()` tags slots with the key they run; `pinned_keys()` / `keys()` back the dashboard's pin UI. |

@@ -15,7 +15,7 @@ unit + 93 API integration + 15 client integration.
 |---|-------|----------|-------|-------|
 | 1 | [Configuration (env vars, CLI, precedence, `PLUGINS` specs)](01-configuration.md) | `src/config.rs` | 49 | 49 sync |
 | 2 | [Prefilter plugins (keyword, chain)](02-prefilter-plugins.md) | `plugins/src/builtin/keyword.rs`, `chain.rs` | 14 | 10 async + 4 sync |
-| 3 | [Hashing, meta files, pruning](03-hashing.md) | `src/hashing.rs` | 34 | 34 sync |
+| 3 | [Hashing, meta files, pruning](03-hashing.md) | `src/hashing/tests.rs` | 34 | 34 sync |
 | 4 | [Request coalescing (`SingleFlight`)](04-coalescing.md) | `src/coalesce.rs` | 5 | 3 sync + 2 async |
 | 5 | [llama backend client plugin](05-llama-backend-plugin.md) | `plugins/src/builtin/llama.rs` | 5 | 4 sync + 1 async |
 | 6 | [Slot management (selection, locks, breaker, drain, PD pools)](06-slot-management.md) | `src/slot_manager.rs` | 52 | 52 async |
