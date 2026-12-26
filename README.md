@@ -860,7 +860,7 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
 - **Coalescing / single-flight** (`coalesce.rs`, 5): leader/follower entry,
   group forget, finish waking waiters with the outcome (incl. the
   early-finish wakeup race), ordered SSE append/drain.
-- **Slot management** (`slot_manager.rs`, 52): slot selection and ordering
+- **Slot management** (`slot_manager/`, 52): slot selection and ordering
   (free-first, used-then-oldest, multi-backend, idle-aware, and the
   `key_affinity` key-free tier — an idle slot already running the
   requested key is picked before the free/LRU tiers), model-aware

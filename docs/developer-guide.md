@@ -51,7 +51,9 @@ llama-proxy-cache/
 │   │   ├── meta.rs         # Meta + meta-file lifecycle (write/prune/pin/clean)
 │   │   ├── candidates.rs   # restore-candidate selection
 │   │   └── tests.rs        # the hashing unit tests (catalog: 03-hashing.md)
-│   ├── slot_manager.rs     # slot pool, routing policy, circuit breaker, drain, save
+│   ├── slot_manager/       # slot pool, routing policy, circuit breaker, drain, save
+│   │   ├── mod.rs          # the slot manager implementation
+│   │   └── tests.rs        # the slot manager unit tests (catalog: 06-slot-management.md)
 │   ├── coalesce.rs         # single-flight coalescing of concurrent same-key requests
 │   ├── meta_store.rs       # in-memory write-through mirror of META_DIR
 │   ├── kv_cleanup.rs       # periodic chain-depth + LRU meta/KV cleanup
@@ -275,7 +277,7 @@ client ─▶ request-log + dashboard middleware         (app/logging.rs: reques
        ─▶ (1) PREFILTER chain                        (Prefilter::check)
              Accept → continue · Reject → 4xx · Serve → cached result (STOP)
        ─▶ coalescing (coalesce.rs: SingleFlight)     leader / follower
-       ─▶ slot acquisition (slot_manager.rs)         breaker + cross-backend retry
+       ─▶ slot acquisition (slot_manager/)           breaker + cross-backend retry
        ─▶ (PD) prefill task when PD_DISAGGREGATION  (app/pipeline.rs: run_pd_prefill)
              bounded chat + KV save on a role-pool slot; any failure
              degrades to the fused path (lpcache-pd-mode=fallback)
@@ -299,7 +301,7 @@ file, and never leads or joins a coalesced group**.
 | `app/` | The axum `Router` and handlers, split into focused modules: `chat.rs` (the OpenAI handlers + coalescing orchestration), `pipeline.rs` (the request pipeline + failover retry + PD handoff), `kv.rs` (the KV save/meta side effects + save-skip rules + prune), `logging.rs` (the `PipelineLog` / `PerfInner` cells, `PendingRequestLog` — writes the XLF record from `Drop` when the response body finishes — and the `request_log_middleware` / identity middleware), `controls.rs` (the `/_control/*` routes), `dashboard.rs` (the dashboard routes + the live-status capture), `sse.rs` / `respond.rs` (the response + SSE helpers); `mod.rs` owns `AppState` (the shared state, Python's `app.state`) and the route mounting. |
 | `config/` | `Config` (all resolved settings), `Cli` (arg parsing), env-var / CLI / default precedence, `validate_backends` (the all-or-nothing model-routing check), `plugin_specs` (synthesising legacy `PREFILTER_*`/`REQUEST_LOG*` into specs) — split into `types` / `core` / `env` / `cli` / `specs` (+ `tests`), re-exported unchanged from `mod.rs`. |
 | `hashing/` | `raw_prefix`, `words_from_text`, `block_hashes_from_text`, the cache key, LCP (`find_best_restore_candidate_metas`), meta read/write/prune (`write_meta_meta`, `prune_meta`, `clean_corrupt_meta`), the `Meta` struct — split into `text` / `names` / `meta` / `candidates` (+ `tests`), re-exported unchanged from `mod.rs`. |
-| `slot_manager.rs` | The slot pool with per-slot locks; the routing policy (`key_affinity` default, `lru`); the per-backend circuit breaker (escalating cooldown, 1 s probe); `drain`/`resume`; `save_after` (with retries) and `restore_slot` orchestration; the per-slot `last_kv` belief; the PD task pools (`acquire_pd`: role- and `kv_cache`-filtered prefill/decode picks with per-pool fail-open); save/restore wire calls serialized per KV basename via `kv_file_lock`. |
+| `slot_manager/` | The slot pool with per-slot locks; the routing policy (`key_affinity` default, `lru`); the per-backend circuit breaker (escalating cooldown, 1 s probe); `drain`/`resume`; `save_after` (with retries) and `restore_slot` orchestration; the per-slot `last_kv` belief; the PD task pools (`acquire_pd`: role- and `kv_cache`-filtered prefill/decode picks with per-pool fail-open); save/restore wire calls serialized per KV basename via `kv_file_lock` — the 52 unit tests live in `tests.rs`. |
 | `coalesce.rs` | `SingleFlight` — groups concurrent same-key requests into a `Flight`; the leader runs the pipeline and the followers share its `SharedOutcome`. |
 | `meta_store.rs` | `MetaStore` — the in-memory write-through mirror of `META_DIR`; restore-candidate selection reads it; `live()` tags slots with the key they run; `pinned_keys()` / `keys()` back the dashboard's pin UI. |
 | `kv_cleanup.rs` | The periodic cleanup round (chain-depth eviction + `META_MAX` LRU re-enforcement), run on the blocking pool, lock-free with the request path. |
