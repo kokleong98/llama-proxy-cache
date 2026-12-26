@@ -192,6 +192,19 @@ pub(super) async fn run_pipeline(
         .map(|o| matches!(o, RestoreOutcome::Restored));
     let mut restore_call = restore_call_label(guard.restored, guard.restore_call);
     let mut restore_ms = guard.restore_ms;
+    // The save-stage context: the request's cache identity + restore
+    // context, shared by the non-streaming completion arms (the post-
+    // response save stage runs once per completed request).
+    let save_ctx = SaveCtx {
+        key,
+        prefix,
+        blocks,
+        backend_model_id,
+        kv_model,
+        restore_key: &restore_key,
+        restore_lcp,
+        is_big,
+    };
     // LRU bookkeeping: a successful restore counts as a "use" of the
     // cached entry — bump its meta timestamp so the post-save prune of
     // this very request cannot evict a cache that was just used
@@ -446,91 +459,17 @@ pub(super) async fn run_pipeline(
                     // backend is reachable). In the Python app the returned error
                     // dict is still a dict, so big requests run the same save +
                     // write-meta path before the 200.
-                    state.sm.report_success(g);
-                    // The slot served a request (small requests never save, so
-                    // without this it would stay "never used" and the free-tier
-                    // pick would pin all traffic to the first slot forever).
-                    state.sm.mark_used(g);
-                    let skip_self = skip_save_for_self_restore(
-                        state.config.skip_save_on_self_restore,
-                        &guard,
-                        &restore_key,
-                        key,
-                        backend_model_id,
-                        &state.config.meta_dir,
-                    );
-                    let skip_sim = skip_save_on_high_similarity(
-                        state.config.skip_save_similarity_th,
-                        &guard,
-                        &restore_key,
-                        restore_lcp,
-                        blocks,
-                    );
-                    let skip_save = skip_self || skip_sim;
-                    let save_ok = if is_big {
-                        if state.config.backends[g.be].kv_cache && skip_save {
-                            // `SKIP_SAVE_ON_SELF_RESTORE` /
-                            // `SKIP_SAVE_SIMILARITY_TH`: the request just
-                            // restored its own key (the KV file already holds
-                            // this key's state) or a nearly identical
-                            // candidate (the new KV adds little beyond it) —
-                            // skip the redundant save + meta write.
-                            // report_success/mark_used ran above.
-                            tracing::info!(
-                                "kv_save_skipped g={g} key={} reason={}",
-                                short16(key),
-                                kv_skip_reason(skip_self, restore_lcp, blocks, &restore_key)
-                            );
-                            prune_cache(&state.config, &state.meta_store);
-                            false
-                        } else if state.config.backends[g.be].kv_cache {
-                            match save_big(
-                                state,
-                                g,
-                                key,
-                                prefix,
-                                blocks,
-                                backend_model_id,
-                                kv_model,
-                            )
-                            .await
-                            {
-                                Ok(out) => {
-                                    // Request log: the total duration of the
-                                    // action=save API calls (the backend may
-                                    // still have rejected the save with a 500).
-                                    if let Ok(mut s) = pl.save_ms.lock() {
-                                        *s = Some(out.call_ms);
-                                    }
-                                    out.ok
-                                }
-                                Err(b) => {
-                                    let (resp, o) = *b;
-                                    state.sm.release(guard);
-                                    pl = with_slot(pl, g, restored, restore_call, restore_ms);
-                                    pl.reason = Some("save_failed".into());
-                                    return (with_pipeline_log(resp, pl), Some(o));
-                                }
-                            }
-                        } else {
-                            // This backend has kv_cache disabled: no KV save
-                            // and no meta write (the KV file could not be
-                            // loaded back by this backend anyway).
-                            tracing::info!(
-                                "kv_save_skipped g={g} key={} reason=backend_kv_cache_disabled",
-                                short16(key)
-                            );
-                            false
-                        }
-                    } else {
-                        false
+                    let dispatch = AttemptState {
+                        g,
+                        restored,
+                        restore_call,
+                        restore_ms,
                     };
-                    state.sm.release(guard);
-                    tracing::info!(
-                        "json_done g={g} key={} saved={save_ok} is_big={is_big} dur_ms={}",
-                        short16(key),
-                        t0.elapsed().as_millis()
-                    );
+                    if let Err(failed) =
+                        finish_json_request(state, guard, &pl, &dispatch, &save_ctx, t0).await
+                    {
+                        return *failed;
+                    }
                     let val = json!({ "object": "error", "message": message, "raw": raw });
                     pl = with_slot(pl, g, restored, restore_call, restore_ms);
                     return (
@@ -542,93 +481,17 @@ pub(super) async fn run_pipeline(
                     );
                 }
                 Ok(JsonChat::Object(out)) => {
-                    state.sm.report_success(g);
-                    // The slot served a request. Big requests also stamp
-                    // `last_used` in `save_after`; small requests never save, so
-                    // without this explicit mark a small-request-only workload
-                    // would keep the first slot in the "never used" free tier
-                    // and pin all traffic to it.
-                    state.sm.mark_used(g);
-                    let skip_self = skip_save_for_self_restore(
-                        state.config.skip_save_on_self_restore,
-                        &guard,
-                        &restore_key,
-                        key,
-                        backend_model_id,
-                        &state.config.meta_dir,
-                    );
-                    let skip_sim = skip_save_on_high_similarity(
-                        state.config.skip_save_similarity_th,
-                        &guard,
-                        &restore_key,
-                        restore_lcp,
-                        blocks,
-                    );
-                    let skip_save = skip_self || skip_sim;
-                    let save_ok = if is_big {
-                        if state.config.backends[g.be].kv_cache && skip_save {
-                            // `SKIP_SAVE_ON_SELF_RESTORE` /
-                            // `SKIP_SAVE_SIMILARITY_TH`: the request just
-                            // restored its own key (the KV file already holds
-                            // this key's state) or a nearly identical
-                            // candidate (the new KV adds little beyond it) —
-                            // skip the redundant save + meta write.
-                            // report_success/mark_used ran above.
-                            tracing::info!(
-                                "kv_save_skipped g={g} key={} reason={}",
-                                short16(key),
-                                kv_skip_reason(skip_self, restore_lcp, blocks, &restore_key)
-                            );
-                            prune_cache(&state.config, &state.meta_store);
-                            false
-                        } else if state.config.backends[g.be].kv_cache {
-                            match save_big(
-                                state,
-                                g,
-                                key,
-                                prefix,
-                                blocks,
-                                backend_model_id,
-                                kv_model,
-                            )
-                            .await
-                            {
-                                Ok(out) => {
-                                    // Request log: the total duration of the
-                                    // action=save API calls (the backend may
-                                    // still have rejected the save with a 500).
-                                    if let Ok(mut s) = pl.save_ms.lock() {
-                                        *s = Some(out.call_ms);
-                                    }
-                                    out.ok
-                                }
-                                Err(b) => {
-                                    let (resp, o) = *b;
-                                    state.sm.release(guard);
-                                    pl = with_slot(pl, g, restored, restore_call, restore_ms);
-                                    pl.reason = Some("save_failed".into());
-                                    return (with_pipeline_log(resp, pl), Some(o));
-                                }
-                            }
-                        } else {
-                            // This backend has kv_cache disabled: no KV save
-                            // and no meta write (the KV file could not be
-                            // loaded back by this backend anyway).
-                            tracing::info!(
-                                "kv_save_skipped g={g} key={} reason=backend_kv_cache_disabled",
-                                short16(key)
-                            );
-                            false
-                        }
-                    } else {
-                        false
+                    let dispatch = AttemptState {
+                        g,
+                        restored,
+                        restore_call,
+                        restore_ms,
                     };
-                    state.sm.release(guard);
-                    tracing::info!(
-                        "json_done g={g} key={} saved={save_ok} is_big={is_big} dur_ms={}",
-                        short16(key),
-                        t0.elapsed().as_millis()
-                    );
+                    if let Err(failed) =
+                        finish_json_request(state, guard, &pl, &dispatch, &save_ctx, t0).await
+                    {
+                        return *failed;
+                    }
                     // Result cache: store the fresh backend result under the
                     // request's cache key so a later same-key (non-stream)
                     // request is answered by the result-cache prefilter
@@ -657,6 +520,142 @@ pub(super) async fn run_pipeline(
         }
     }
     unreachable!("every attempt returns or schedules the retry")
+}
+
+/// The dispatch state of one attempt: the slot the request runs on and
+/// what its KV restore did — the request-log fields, re-tracked when a
+/// failover retry re-acquires on a different slot.
+struct AttemptState {
+    g: GSlot,
+    restored: Option<bool>,
+    restore_call: Option<&'static str>,
+    restore_ms: Option<f64>,
+}
+
+/// The request's cache identity + restore context the post-response
+/// save stage needs (the non-streaming completion arms share it).
+struct SaveCtx<'a> {
+    key: &'a str,
+    prefix: &'a str,
+    blocks: &'a [String],
+    backend_model_id: &'a str,
+    kv_model: &'a str,
+    restore_key: &'a Option<String>,
+    restore_lcp: Option<usize>,
+    is_big: bool,
+}
+
+/// The shared completion of the non-streaming path (the `NonJson` and
+/// `Object` arms): reports the slot as used, evaluates the save-skip
+/// rules (`SKIP_SAVE_ON_SELF_RESTORE` / `SKIP_SAVE_SIMILARITY_TH`),
+/// runs the big-request save + meta write (`save_big`) when applicable,
+/// releases the slot and logs `json_done`.
+///
+/// `Err((response, outcome))` on a save failure (boxed: axum's `Response`
+/// is inherently large — the same pattern as [`save_big`]) — the slot has
+/// been released and the response carries the pipeline log filled in with
+/// the slot fields and the `save_failed` reason by then.
+async fn finish_json_request(
+    state: &AppState,
+    guard: SlotGuard,
+    pl: &PipelineLog,
+    attempt: &AttemptState,
+    ctx: &SaveCtx<'_>,
+    t0: Instant,
+) -> Result<(), Box<(Response, Option<SharedOutcome>)>> {
+    let g = attempt.g;
+    let is_big = ctx.is_big;
+    let key = ctx.key;
+    state.sm.report_success(g);
+    // The slot served a request (small requests never save, so without
+    // this it would stay "never used" and the free-tier pick would pin
+    // all traffic to the first slot forever).
+    state.sm.mark_used(g);
+    let skip_self = skip_save_for_self_restore(
+        state.config.skip_save_on_self_restore,
+        &guard,
+        ctx.restore_key,
+        key,
+        ctx.backend_model_id,
+        &state.config.meta_dir,
+    );
+    let skip_sim = skip_save_on_high_similarity(
+        state.config.skip_save_similarity_th,
+        &guard,
+        ctx.restore_key,
+        ctx.restore_lcp,
+        ctx.blocks,
+    );
+    let skip_save = skip_self || skip_sim;
+    let save_ok = if is_big {
+        if state.config.backends[g.be].kv_cache && skip_save {
+            // `SKIP_SAVE_ON_SELF_RESTORE` / `SKIP_SAVE_SIMILARITY_TH`: the
+            // request just restored its own key (the KV file already holds
+            // this key's state) or a nearly identical candidate (the new KV
+            // adds little beyond it) — skip the redundant save + meta write.
+            // report_success/mark_used ran above.
+            tracing::info!(
+                "kv_save_skipped g={g} key={} reason={}",
+                short16(key),
+                kv_skip_reason(skip_self, ctx.restore_lcp, ctx.blocks, ctx.restore_key)
+            );
+            prune_cache(&state.config, &state.meta_store);
+            false
+        } else if state.config.backends[g.be].kv_cache {
+            match save_big(
+                state,
+                g,
+                key,
+                ctx.prefix,
+                ctx.blocks,
+                ctx.backend_model_id,
+                ctx.kv_model,
+            )
+            .await
+            {
+                Ok(out) => {
+                    // Request log: the total duration of the action=save API
+                    // calls (the backend may still have rejected the save
+                    // with a 500).
+                    if let Ok(mut s) = pl.save_ms.lock() {
+                        *s = Some(out.call_ms);
+                    }
+                    out.ok
+                }
+                Err(b) => {
+                    let (resp, o) = *b;
+                    state.sm.release(guard);
+                    let mut failed_pl = with_slot(
+                        pl.clone(),
+                        g,
+                        attempt.restored,
+                        attempt.restore_call,
+                        attempt.restore_ms,
+                    );
+                    failed_pl.reason = Some("save_failed".into());
+                    return Err(Box::new((with_pipeline_log(resp, failed_pl), Some(o))));
+                }
+            }
+        } else {
+            // This backend has kv_cache disabled: no KV save and no meta
+            // write (the KV file could not be loaded back by this backend
+            // anyway).
+            tracing::info!(
+                "kv_save_skipped g={g} key={} reason=backend_kv_cache_disabled",
+                short16(key)
+            );
+            false
+        }
+    } else {
+        false
+    };
+    state.sm.release(guard);
+    tracing::info!(
+        "json_done g={g} key={} saved={save_ok} is_big={is_big} dur_ms={}",
+        short16(key),
+        t0.elapsed().as_millis()
+    );
+    Ok(())
 }
 
 /// Build the body sent to llama.cpp (same fields as app.py), pinned to
