@@ -26,7 +26,16 @@ llama-proxy-cache/
 ├── src/                    # the lpcache crate (the proxy core + `lpcache` binary)
 │   ├── main.rs             # entry point: CLI/env → Config, load plugins, serve
 │   ├── lib.rs              # module roots; re-exports `lpcache_plugins` as `plugins`
-│   ├── app.rs              # the HTTP API (axum Router), request pipeline, middleware
+│   ├── app/                # the HTTP API (axum Router)
+│   │   ├── mod.rs          # AppState, route mounting, middleware wiring
+│   │   ├── chat.rs         # the OpenAI handlers (/v1/models, /v1/chat/completions)
+│   │   ├── pipeline.rs     # the per-request backend pipeline + failover retry + PD handoff
+│   │   ├── kv.rs           # KV save/meta side effects, save-skip rules, LRU prune
+│   │   ├── logging.rs      # PipelineLog / PerfInner, pending-request record, middlewares
+│   │   ├── controls.rs     # the operator control endpoints (/_control/...)
+│   │   ├── dashboard.rs    # the dashboard routes + live ProxyStatus capture
+│   │   ├── sse.rs          # SSE response builders, completion <-> SSE conversions
+│   │   └── respond.rs      # shared response helpers (JSON error, raw bytes, short16)
 │   ├── config.rs           # Config + Cli: env vars, CLI flags, defaults, precedence
 │   ├── hashing.rs          # cache key, block hashes, LCP, meta files, pruning
 │   ├── slot_manager.rs     # slot pool, routing policy, circuit breaker, drain, save
@@ -243,18 +252,18 @@ This is the code-level map for a contributor.
 
 ### 3.1 The request pipeline
 
-A `POST /v1/chat/completions` flows through `app.rs` as follows (the numbered
-**hooks** are where a loaded plugin acts — see §5):
+A `POST /v1/chat/completions` flows through the `app` module as follows (the
+numbered **hooks** are where a loaded plugin acts — see §5):
 
 ```
-client ─▶ request-log + dashboard middleware         (app.rs: request_log_middleware)
+client ─▶ request-log + dashboard middleware         (app/logging.rs: request_log_middleware)
        ─▶ PayloadLogger.log_payload(raw, headers)    (H: as the payload arrives)
-       ─▶ parse body, compute KV cache key           (app.rs: chat)
+       ─▶ parse body, compute KV cache key           (app/chat.rs: chat)
        ─▶ (1) PREFILTER chain                        (Prefilter::check)
              Accept → continue · Reject → 4xx · Serve → cached result (STOP)
        ─▶ coalescing (coalesce.rs: SingleFlight)     leader / follower
        ─▶ slot acquisition (slot_manager.rs)         breaker + cross-backend retry
-       ─▶ (PD) prefill task when PD_DISAGGREGATION  (app.rs: run_pd_prefill)
+       ─▶ (PD) prefill task when PD_DISAGGREGATION  (app/pipeline.rs: run_pd_prefill)
              bounded chat + KV save on a role-pool slot; any failure
              degrades to the fused path (lpcache-pd-mode=fallback)
        ─▶ KV restore (hashing.rs: LCP candidate)     big requests only
@@ -274,7 +283,7 @@ file, and never leads or joins a coalesced group**.
 
 | Module | Owns |
 |---|---|
-| `app.rs` | The axum `Router` and handlers (`models`, `chat`, the `/_control/*` routes, the dashboard routes); the request pipeline; the `request_log_middleware`; `PendingRequestLog` (writes the XLF record from `Drop` when the response body finishes); `AppState` (the shared state, Python's `app.state`). |
+| `app/` | The axum `Router` and handlers, split into focused modules: `chat.rs` (the OpenAI handlers + coalescing orchestration), `pipeline.rs` (the request pipeline + failover retry + PD handoff), `kv.rs` (the KV save/meta side effects + save-skip rules + prune), `logging.rs` (the `PipelineLog` / `PerfInner` cells, `PendingRequestLog` — writes the XLF record from `Drop` when the response body finishes — and the `request_log_middleware` / identity middleware), `controls.rs` (the `/_control/*` routes), `dashboard.rs` (the dashboard routes + the live-status capture), `sse.rs` / `respond.rs` (the response + SSE helpers); `mod.rs` owns `AppState` (the shared state, Python's `app.state`) and the route mounting. |
 | `config.rs` | `Config` (all resolved settings), `Cli` (arg parsing), env-var / CLI / default precedence, `validate_backends` (the all-or-nothing model-routing check), `plugin_specs` (synthesising legacy `PREFILTER_*`/`REQUEST_LOG*` into specs). |
 | `hashing.rs` | `raw_prefix`, `words_from_text`, `block_hashes_from_text`, the cache key, LCP (`find_best_restore_candidate_metas`), meta read/write/prune (`write_meta_meta`, `prune_meta`, `clean_corrupt_meta`), the `Meta` struct. |
 | `slot_manager.rs` | The slot pool with per-slot locks; the routing policy (`key_affinity` default, `lru`); the per-backend circuit breaker (escalating cooldown, 1 s probe); `drain`/`resume`; `save_after` (with retries) and `restore_slot` orchestration; the per-slot `last_kv` belief; the PD task pools (`acquire_pd`: role- and `kv_cache`-filtered prefill/decode picks with per-pool fail-open); save/restore wire calls serialized per KV basename via `kv_file_lock`. |
