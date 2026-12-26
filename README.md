@@ -925,7 +925,7 @@ Unit tests live in `#[cfg(test)]` modules next to the code they cover.
   payload files with `{seq}-{timestamp}-{key16}` names, unique names per
   request (incl. concurrent writers), `nokey` fallback for unparseable
   payloads, `.bin` for non-UTF-8 payloads, factory `dir` validation.
-- **`dashboard`** (`dashboard.rs`, 24): factory defaults/validation, stats
+- **`dashboard`** (`dashboard/`, 25): factory defaults/validation, stats
   path join, counters/time-series/recent updates (incl. the per-request
   and per-bucket process resource fields — CPU ms, disk bytes read/written,
   peak RAM), resource metrics absent when records lack them, `?since`
