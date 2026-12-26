@@ -128,6 +128,8 @@
 //!   `/_control/identity/...`).
 //! - [`dashboard`] — the dashboard page/stats routes and the live
 //!   proxy-status capture.
+//! - [`stream`] — the background stream-reader task (SSE pump, KV save
+//!   stage, result-cache store, coalesced-group finish).
 //! - [`sse`] — the SSE response builders and the completion <-> SSE
 //!   conversions.
 //! - [`respond`] — the shared response helpers (JSON error, raw bytes,
@@ -141,6 +143,7 @@ mod logging;
 mod pipeline;
 mod respond;
 mod sse;
+mod stream;
 
 pub use kv::{remove_orphan_kv, startup_meta_cleanup};
 
